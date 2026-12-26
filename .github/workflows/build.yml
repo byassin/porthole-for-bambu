@@ -1,0 +1,58 @@
+name: Build
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: "1.26" }
+      - run: go vet -unsafeptr=false -composites=false . && go test .
+      - run: packaging/windows.sh
+      - name: Try it on the pretend printer
+        run: |
+          (cd pretend-printer && go build -o ../out/printer.exe .)
+          out/printer.exe -h264 pretend-printer/scene.h264 -ip 127.0.0.1 -ctl out/ctl > out/printer.log 2>&1 &
+          sleep 3
+          PORTHOLE_HOST=127.0.0.1 PORTHOLE_CODE=a1b2c3d4 PORTHOLE_PNG=out/frame.png go test -run 'TestWatch|TestSeed' -v . | tee out/test.log
+          "out/Bambu Porthole/Bambu Porthole.exe" &
+          sleep 12
+          powershell -File packaging/shot.ps1 out/1.png
+          echo '{"gcode_state":"FINISH","mc_percent":100,"mc_remaining_time":0}' > out/ctl
+          sleep 4
+          powershell -File packaging/shot.ps1 out/2.png
+          cp "$APPDATA/Porthole/porthole.log" out/ || true
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            out/*.zip
+            out/*.png
+            out/*.log
+  mac:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: "1.26" }
+      - run: go vet -composites=false . && go test .
+      - run: packaging/mac.sh
+      - name: Try it on the pretend printer
+        run: packaging/try-mac.sh
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mac
+          path: |
+            out/*.zip
+            out/*.png
+            out/*.log

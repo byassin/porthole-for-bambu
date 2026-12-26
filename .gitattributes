@@ -1,0 +1,4 @@
+* text=auto eol=lf
+*.h264 binary
+*.syso binary
+packaging/*.txt text eol=crlf

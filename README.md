@@ -1,0 +1,75 @@
+# Bambu Porthole
+
+A small live window into your Bambu Lab X2D, for Windows and Mac. It shows the
+printer's camera without opening Bambu Studio, and tells you how the print is
+going.
+
+![Porthole showing a pretend printer](docs/live.png)
+
+*The picture above is the pretend printer used for testing.*
+
+## What it does
+
+- Shows the live camera at full speed, fitted or filling the window, with zoom up to 8×
+- Says whether the picture is live, frozen (and how old it is) or gone, and reconnects by itself
+- Shows progress and time left, and if you like, temperatures and AMS spools
+- Alerts you when a print finishes, fails or pauses, or the printer reports a problem
+- Lives by the clock (Windows) or in the menu bar (Mac), and opens with Ctrl+Alt+P or ⌃⌥P
+- Lets go of the camera when hidden, so another app can use it
+- Remembers its place, size and printers, and keeps each access code locked on your computer
+
+It only listens. It can't start, pause or stop a print.
+
+## Set up
+
+1. On the printer, open **Settings > General** and turn on **LAN Only Liveview**.
+   Leave **LAN Only Mode** off, so cloud printing and Bambu Handy keep working.
+2. Download Porthole from [Releases](../../releases) and open it. It isn't signed, so:
+   - **Windows** may say it doesn't know the app. Choose **More info**, then **Run anyway**.
+   - **macOS** stops it the first time. Open **System Settings > Privacy & Security** and choose **Open Anyway**.
+3. Type the access code from the printer's screen (**Settings > Network**).
+
+Porthole needs Windows 10 or 11, or macOS 12 or later, on the same network as the printer.
+
+## How it works
+
+The X2D serves its camera as H.264 over RTSPS on port 322, and publishes its
+status over MQTT on port 8883. Porthole reads both directly, with no cloud and
+no server in between. The video is decoded by Windows (Media Foundation) or
+macOS (VideoToolbox), so there is nothing else to install. The interface is
+drawn with [Gio](https://gioui.org).
+
+The access code is locked with Windows' own encryption (DPAPI), or with a key
+in the Mac's Keychain. The printer uses a certificate that Bambu Lab signs
+itself, so Porthole accepts it without checking who signed it. Use it on a
+network you trust.
+
+Only the X2D has been tried. Other Bambu Lab printers that serve RTSPS on port
+322 may work too.
+
+## Build it
+
+You need Go 1.26 or later.
+
+```sh
+packaging/windows.sh   # Bambu Porthole.exe, from any system
+packaging/mac.sh       # Bambu Porthole.app, on a Mac with Xcode's command line tools
+```
+
+There is a pretend printer to try things on, with no printer needed:
+
+```sh
+cd pretend-printer
+go run . -h264 scene.h264 -ip 127.0.0.1   # access code a1b2c3d4
+```
+
+## Thanks
+
+To the [ha-bambulab](https://github.com/greghesp/ha-bambulab) project for
+collecting the printer's error texts, and to the authors of everything in
+[Licences.txt](packaging/Licences.txt).
+
+## Licence
+
+[MIT](LICENSE). This is an independent project. It isn't made, endorsed or
+supported by Bambu Lab, whose names belong to them.
