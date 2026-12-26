@@ -1,31 +1,36 @@
-BAMBU PORTHOLE 3
+PORTHOLE FOR BAMBU 3.1
 Your Bambu Lab X2D as widgets on your desktop, with its live camera.
 
 START
 1. On the printer: Settings, General, turn on LAN Only Liveview.
    Leave LAN Only Mode off, so cloud printing and Bambu Handy keep working.
-2. Unzip this folder, then open Bambu Porthole.exe.
+2. Unzip this folder, then open Porthole for Bambu.exe.
    Windows may say it doesn't know the app: More info, Run anyway.
 3. Type the access code from the printer's screen (Settings, Network), press Watch.
 
-Coming from version 1 or 2? Quit it, then open this one. Your printer and its
-code are already there. You can delete the old folder.
+Coming from an older version, called Bambu Porthole? Quit it first: right-click
+its icon by the clock, then Quit. Then open this one. Your printer, its code and
+your widgets are already there. You can delete the old folder.
 
 USING IT
-Drag a widget by the picture or a card. Drag its sides or bottom to size it.
-Move the mouse over it for the buttons.
+Drag a widget by the picture or a card to move it.
+Drag any edge or corner to make it bigger or smaller. The mark in the camera's
+corner shows where. The camera keeps its shape and always shows everything.
+Move the mouse over the camera for its buttons. Click the picture to hide them,
+and click again to bring them back.
 
 Scroll or + and -   zoom, then drag to look around. 0 goes back.
 F or double-click   full screen, and Esc to leave
 I                   small, medium or large
 N                   add a widget
 T                   keep on top
-L                   fill or fit, in full screen or with the shape unlocked
 Ctrl+Alt+P          show or hide your widgets from anywhere
 
 WIDGETS
-Add a widget gives you Small, Medium or Large, with or without the camera, for
-any printer you've used. The button with a small window in its corner pops the
+Small shows only the camera. Medium adds the print. Large adds temperatures and
+AMS filament. Settings opens beside the widget, so you see each one as you pick.
+Add a widget gives you another, with or without the camera, for any printer
+you've used. The button with a small window in its corner pops the
 camera out into a widget of its own. Remove a widget from its Settings.
 
 GOOD TO KNOW

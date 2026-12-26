@@ -6,6 +6,7 @@ import (
 	"image"
 	"log"
 	"math"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -40,6 +41,23 @@ const (
 	sheetSetup
 	sheetAdd
 )
+
+// room is what's free on the screen around the widget's cards, in pixels.
+type room struct {
+	left, right, above, below int
+	across                    int  // the whole screen
+	hold                      bool // the widget is being moved or sized: change nothing now
+}
+
+type side int
+
+const (
+	sideNone side = iota // under the camera, when the screen is too narrow for it
+	sideRight
+	sideLeft
+)
+
+const sheetWidth = 380
 
 // ui is one widget on the screen and everything it remembers between frames.
 type ui struct {
@@ -89,13 +107,29 @@ type ui struct {
 	full      bool
 	fullCards bool
 
-	area, cardTag int // pointer tags
-	moved         time.Time
-	inside        bool
-	measuring     bool
-	still         bool // no entrances, for pictures of it
-	tick          int
-	restH         int // what the other cards take, for resizing
+	area, cardTag, glassTag int // pointer tags
+	moved                   time.Time
+	over, onGlass           bool   // the mouse is on the picture, or on the glass around its buttons
+	edge                    bool   // or on an edge that can be dragged
+	wandered                bool   // since the press, so it's no click
+	tapped                  bool   // the last click changed what shows
+	fullQuiet               bool   // no buttons in full screen
+	note                    string // said for a moment
+	noteAt                  time.Time
+	measuring               bool
+	still                   bool // no entrances, for pictures of it
+	tick                    int
+
+	// A sheet opens beside the widget, so the widget shows what it changes.
+	room      room            // on the screen, around the widget
+	side      side            // where the sheet is
+	aside     bool            // it is there now
+	tight     bool            // the screen is too low for all its words
+	drawAside bool            // its cards are being drawn
+	restH     int             // what the cards under the camera take
+	mainRect  image.Rectangle // the widget's own cards, in the window
+	sideRect  image.Rectangle // and the sheet beside them
+	shift     image.Point     // how far the sheet pushed them from the window's corner
 
 	open      sheet
 	wantAdd   atomic.Bool
@@ -114,7 +148,7 @@ type ui struct {
 
 	code, addr                                                      widget.Editor
 	watchBtn, cancelBtn, manualBtn, otherBtn                        widget.Clickable
-	topKey, fitKey, shapeKey, infoKey, fullKey, popKey              widget.Clickable
+	topKey, infoKey, fullKey, popKey                                widget.Clickable
 	inKey, outKey, gearKey, resetKey, minKey, closeKey              widget.Clickable
 	alertsRow, keepRow, topRow, changeRow, addRow, quitRow, doneBtn widget.Clickable
 	removeRow, retryBtn, helpChangeBtn                              widget.Clickable
@@ -179,8 +213,8 @@ func (u *ui) config() tile {
 // than the smallest widgets have.
 func (u *ui) width() int {
 	w := u.config().Width
-	if u.open != sheetNone || u.seeking {
-		w = max(w, 380)
+	if u.open != sheetNone && !u.aside || u.seeking && u.open != sheetSetup {
+		w = max(w, sheetWidth)
 	}
 	return w
 }
@@ -244,7 +278,7 @@ func (u *ui) sight() sight {
 }
 
 func (u *ui) keys() []*widget.Clickable {
-	return []*widget.Clickable{&u.topKey, &u.fitKey, &u.shapeKey, &u.infoKey, &u.fullKey, &u.popKey, &u.inKey, &u.outKey, &u.gearKey, &u.resetKey, &u.minKey, &u.closeKey}
+	return []*widget.Clickable{&u.topKey, &u.infoKey, &u.fullKey, &u.popKey, &u.inKey, &u.outKey, &u.gearKey, &u.resetKey, &u.minKey, &u.closeKey}
 }
 
 // ---- A frame
@@ -256,7 +290,12 @@ func (u *ui) frame(gtx layout.Context) image.Point {
 	u.tick++
 	u.settle(gtx)
 	v := u.sight()
+	was := u.full
 	u.input(gtx, v)
+	if now := u.full; now != was { // this frame is still the size it was
+		u.full = was
+		defer func() { u.full = now }()
+	}
 	v = u.sight() // what was pressed shows at once
 	if v.setup != u.seeking {
 		u.seeking, u.focused = v.setup, false
@@ -273,7 +312,9 @@ func (u *ui) frame(gtx layout.Context) image.Point {
 	win := gtx.Constraints.Max
 	u.camShown = !v.tile.Blind && u.eng.Load() != nil && !(v.setup && v.phase == phaseCode)
 	if u.full && u.camShown {
+		u.aside, u.shift, u.sideRect = false, image.Point{}, image.Rectangle{}
 		u.camRect = image.Rectangle{Max: win}
+		u.mainRect = u.camRect
 		u.camera(gtx, v)
 		if u.fullCards || u.open != sheetNone || v.setup || u.needHelp(v) {
 			w := min(gtx.Dp(360), win.X-2*out)
@@ -281,29 +322,39 @@ func (u *ui) frame(gtx layout.Context) image.Point {
 		}
 		return win
 	}
-	inner := image.Rect(out, out, win.X-out, win.Y-out)
+	name, one, tall := u.placeSheet(gtx, v, win.X-2*out)
+	inner := image.Rect(out, out, win.X-out, win.Y-out).Add(u.shift)
 	y := inner.Min.Y
 	if u.camShown {
-		// The cards below are measured first, so a tall pile leaves room for itself.
-		rec := op.Record(gtx.Ops)
-		u.measuring = true
-		rest := u.stack(gtx, v, image.Rect(inner.Min.X, 0, inner.Max.X, 1<<20))
-		u.measuring = false
-		rec.Stop()
-		if rest > 0 {
-			rest += gtx.Dp(cardGap)
+		// The cards below are measured first, so a tall pile leaves room for
+		// itself, and the camera keeps the picture's shape whatever is left.
+		var rest, h int
+		full := inner
+		for try := range 5 {
+			rest = u.measure(gtx, func(gtx layout.Context) int {
+				return u.stack(gtx, v, image.Rect(inner.Min.X, 0, inner.Max.X, 1<<20))
+			})
+			if rest > 0 {
+				rest += gtx.Dp(cardGap)
+			}
+			h = int(float32(inner.Dx())/u.ratio + .5)
+			if h <= inner.Dy()-rest || try == 4 {
+				break
+			}
+			if try == 3 { // no width will do: soft bars at the picture's sides, then
+				inner = full
+				continue
+			}
+			inner.Max.X = inner.Min.X + max(gtx.Dp(unit.Dp(tile{}.least())), int(float32(inner.Dy()-rest)*u.ratio))
 		}
 		u.restH = rest
-		h := int(float32(inner.Dx())/u.ratio + .5)
-		if v.tile.Free && v.tile.Height > 0 {
-			h = gtx.Dp(unit.Dp(v.tile.Height))
-		}
-		h = max(gtx.Dp(130), min(h, inner.Dy()-rest))
+		h = max(gtx.Dp(120), min(h, inner.Dy()-rest))
 		u.camRect = image.Rect(inner.Min.X, y, inner.Max.X, y+h)
 		y = u.camRect.Max.Y + gtx.Dp(cardGap)
 	} else {
 		u.camSoft, u.camMid = u.deskSoft, u.deskSharp
 		u.shown = nil
+		u.over, u.onGlass = false, false
 	}
 	u.slabShadow(gtx)
 	h := u.stack(gtx, v, image.Rect(inner.Min.X, y, inner.Max.X, 1<<20))
@@ -313,7 +364,91 @@ func (u *ui) frame(gtx layout.Context) image.Point {
 			y -= gtx.Dp(cardGap)
 		}
 	}
-	return image.Pt(win.X, y+h+out)
+	u.mainRect = image.Rect(inner.Min.X, inner.Min.Y, inner.Max.X, y+h)
+	all := u.mainRect
+	if u.aside {
+		x := u.mainRect.Max.X + gtx.Dp(cardGap)
+		if u.side == sideLeft {
+			x = out
+		}
+		u.sideRect = image.Rect(x, out, x+gtx.Dp(sheetWidth), out+tall)
+		u.drawAside = true
+		u.cards(gtx, u.sideRect, []layout.Widget{one}, []string{name})
+		u.drawAside = false
+		all = all.Union(u.sideRect)
+	}
+	for id, e := range u.eases { // cards that left will come in again
+		if s, ok := id.(string); ok && len(s) > 5 && s[:5] == "card " && e.used != u.tick {
+			delete(u.eases, id)
+		}
+	}
+	return all.Max.Add(image.Pt(out, out))
+}
+
+// measure says how tall something will be, without drawing it.
+func (u *ui) measure(gtx layout.Context, f func(layout.Context) int) int {
+	rec := op.Record(gtx.Ops)
+	defer rec.Stop()
+	u.measuring = true
+	defer func() { u.measuring = false }()
+	return f(gtx)
+}
+
+// placeSheet decides where an open sheet goes: beside a widget that is wide
+// pixels across, on the side with room, and high enough to be seen whole.
+func (u *ui) placeSheet(gtx layout.Context, v sight, wide int) (string, layout.Widget, int) {
+	was := u.aside
+	u.aside, u.shift, u.sideRect = false, image.Point{}, image.Rectangle{}
+	name, one := u.sheet(v)
+	if one == nil || u.eng.Load() == nil {
+		return "", nil, 0
+	}
+	need := gtx.Dp(sheetWidth) + gtx.Dp(cardGap)
+	if !was || !u.room.hold {
+		switch {
+		case need <= u.room.right && !(was && u.side == sideLeft && need <= u.room.left):
+			u.side = sideRight
+		case need <= u.room.left:
+			u.side = sideLeft
+		case need+wide > u.room.across:
+			u.side = sideNone
+		case u.room.left > u.room.right:
+			u.side = sideLeft
+		default:
+			u.side = sideRight
+		}
+	}
+	u.tight = u.side == sideNone
+	if u.tight {
+		return "", nil, 0
+	}
+	u.aside = true
+	size := func(gtx layout.Context) int {
+		return u.cards(gtx, image.Rect(0, 0, gtx.Dp(sheetWidth), 1<<20), []layout.Widget{one}, []string{name})
+	}
+	tall := u.measure(gtx, size)
+	if tall > u.room.above+u.room.below {
+		u.tight = true
+		tall = u.measure(gtx, size)
+	}
+	if u.side == sideLeft {
+		u.shift.X = need
+	}
+	u.shift.Y = max(0, min(tall-u.room.below, u.room.above))
+	return name, one, tall
+}
+
+// sheet is the card that's open, if it can stand beside the widget.
+func (u *ui) sheet(v sight) (string, layout.Widget) {
+	switch u.open {
+	case sheetSettings:
+		return "settings", u.settingsCard(v)
+	case sheetAdd:
+		return "add", u.addCard(v)
+	case sheetSetup:
+		return "setup", u.setupCard(v)
+	}
+	return "", nil
 }
 
 func (u *ui) needHelp(v sight) bool {
@@ -325,12 +460,10 @@ func (u *ui) stack(gtx layout.Context, v sight, r image.Rectangle) int {
 	var one layout.Widget
 	name := ""
 	switch {
-	case v.setup:
+	case u.open != sheetNone && !u.aside:
+		name, one = u.sheet(v)
+	case v.setup && u.open == sheetNone:
 		one, name = u.setupCard(v), "setup"
-	case u.open == sheetSettings:
-		one, name = u.settingsCard(v), "settings"
-	case u.open == sheetAdd:
-		one, name = u.addCard(v), "add"
 	case u.camShown && u.helpCard(v) != nil:
 		one, name = u.helpCard(v), "help"
 	}
@@ -406,7 +539,7 @@ func (u *ui) cards(gtx layout.Context, r image.Rectangle, list []layout.Widget, 
 			calls[i].Add(gtx.Ops)
 		}()
 		used = max(used, box.Max.Y-r.Min.Y)
-		if i == 0 && !u.camShown {
+		if i == 0 && !u.camShown && !u.drawAside {
 			u.cardCorner(gtx, box)
 		}
 		if wide {
@@ -417,11 +550,6 @@ func (u *ui) cards(gtx layout.Context, r image.Rectangle, list []layout.Widget, 
 	}
 	if u.measuring {
 		return used
-	}
-	for id, e := range u.eases { // cards that left will come in again
-		if s, ok := id.(string); ok && len(s) > 5 && s[:5] == "card " && e.used != u.tick {
-			delete(u.eases, id)
-		}
 	}
 	return used
 }
@@ -449,8 +577,7 @@ func (u *ui) camera(gtx layout.Context, v sight) {
 	if v.pic != nil {
 		u.prepare(gtx, v)
 		paint.Fill(gtx.Ops, rgba{0x08, 0x0A, 0x0D, 0xFF})
-		if v.tile.Fill || !v.tile.Free && !u.full { // nothing shows around it
-		} else {
+		if abs(float32(r.Dx())/u.ratio-float32(r.Dy())) > 2 { // something shows around it
 			u.haze(gtx, r)
 		}
 		drawImage(gtx.Ops, u.shownOp, f32.Pt(u.scale*float32(u.shownK), u.scale*float32(u.shownK)), u.off)
@@ -485,7 +612,8 @@ func (u *ui) camera(gtx layout.Context, v sight) {
 	}
 	u.badge(gtx, v, stale)
 	u.tools(gtx, v)
-	u.corner(gtx)
+	u.corner(gtx, v)
+	u.grip(gtx)
 }
 
 // haze fills the room around a fitted picture with a blur of it.
@@ -497,7 +625,7 @@ func (u *ui) haze(gtx layout.Context, r image.Rectangle) {
 	paint.Fill(gtx.Ops, rgba{0x06, 0x08, 0x0A, 0x90})
 }
 
-// prepare works out where the picture goes: fitted or filling, zoomed, panned.
+// prepare works out where the picture goes: fitted, zoomed, panned.
 func (u *ui) prepare(gtx layout.Context, v sight) {
 	p, r := v.pic, u.camRect
 	in := p.img.Rect.Size()
@@ -509,9 +637,9 @@ func (u *ui) prepare(gtx layout.Context, v sight) {
 	}
 	w, h := float32(r.Dx()), float32(r.Dy())
 	kx, ky := w/float32(in.X), h/float32(in.Y)
-	base := min(kx, ky)
-	if v.tile.Fill || !v.tile.Free && !u.full {
-		base = max(kx, ky)
+	base := min(kx, ky) // the whole picture, always
+	if kx < ky*1.02 && ky < kx*1.02 {
+		base = max(kx, ky) // no hairline from rounding
 	}
 	u.scale = base * u.zoom
 	pw, ph := float32(in.X)*u.scale, float32(in.Y)*u.scale
@@ -584,7 +712,10 @@ func (u *ui) input(gtx layout.Context, v sight) {
 		if !ok {
 			continue
 		}
-		u.moved = gtx.Now
+		u.over = p.Kind != pointer.Leave && p.Kind != pointer.Cancel
+		if u.over {
+			u.moved = gtx.Now
+		}
 		switch p.Kind {
 		case pointer.Scroll:
 			if p.Scroll.Y != 0 && v.pic != nil {
@@ -597,10 +728,15 @@ func (u *ui) input(gtx layout.Context, v sight) {
 			}
 			d := p.Position.Sub(u.clickAt)
 			if gtx.Now.Sub(u.click) < 400*time.Millisecond && d.X*d.X+d.Y*d.Y < 100 && v.pic != nil {
+				if u.tapped { // the first of the two was no click of its own
+					u.hush(v)
+				}
+				u.note = ""
 				u.fullscreen()
 				u.click = time.Time{}
 				break
 			}
+			u.tapped, u.wandered = false, false
 			u.click, u.clickAt = gtx.Now, p.Position
 			u.dragging, u.press, u.last = true, p.Position, p.Position
 		case pointer.Drag:
@@ -608,6 +744,7 @@ func (u *ui) input(gtx layout.Context, v sight) {
 				break
 			}
 			d := p.Position.Sub(u.press)
+			u.wandered = u.wandered || d.X*d.X+d.Y*d.Y > 16
 			switch {
 			case u.zoom > 1:
 				u.pan = u.pan.Add(p.Position.Sub(u.last))
@@ -616,8 +753,29 @@ func (u *ui) input(gtx layout.Context, v sight) {
 				u.dragging, u.click = false, time.Time{}
 				u.native.drag()
 			}
-		case pointer.Release, pointer.Cancel:
+		case pointer.Release:
+			if u.dragging && !u.wandered && v.pic != nil {
+				u.tapped = true
+				if u.hush(v) {
+					u.say(gtx, "Click again for the buttons")
+				} else {
+					u.note = ""
+				}
+			}
 			u.dragging = false
+		case pointer.Cancel:
+			u.dragging = false
+		}
+	}
+	for { // the glass between the buttons isn't the picture
+		e, ok := gtx.Event(pointer.Filter{Target: &u.glassTag, Kinds: pointer.Press | pointer.Release | pointer.Move | pointer.Enter | pointer.Leave | pointer.Cancel})
+		if !ok {
+			break
+		}
+		if p, ok := e.(pointer.Event); ok {
+			if u.onGlass = p.Kind != pointer.Leave && p.Kind != pointer.Cancel; u.onGlass {
+				u.moved = gtx.Now
+			}
 		}
 	}
 	for { // a card is a handle too
@@ -629,7 +787,9 @@ func (u *ui) input(gtx layout.Context, v sight) {
 		if !ok {
 			continue
 		}
-		u.moved = gtx.Now
+		if p.Kind != pointer.Cancel {
+			u.moved = gtx.Now
+		}
 		switch p.Kind {
 		case pointer.Press:
 			u.moving, u.press = p.Buttons.Contain(pointer.ButtonPrimary), p.Position
@@ -646,7 +806,7 @@ func (u *ui) input(gtx layout.Context, v sight) {
 
 	filters := []event.Filter{key.Filter{Name: key.NameF11}, key.Filter{Name: key.NameEscape}}
 	if !v.setup {
-		for _, n := range []key.Name{"F", "T", "I", "L", "N", "0", "+", "=", "-"} {
+		for _, n := range []key.Name{"F", "T", "I", "N", "0", "+", "=", "-"} {
 			filters = append(filters, key.Filter{Name: n, Optional: key.ModShift})
 		}
 	}
@@ -674,9 +834,7 @@ func (u *ui) input(gtx layout.Context, v sight) {
 		case "T":
 			u.toggleTop()
 		case "I":
-			u.resize()
-		case "L":
-			u.toggleFill()
+			u.resize(gtx)
 		case "N":
 			u.show(sheetAdd)
 		case "0":
@@ -695,12 +853,7 @@ func (u *ui) input(gtx layout.Context, v sight) {
 	}
 	did(&u.topKey, u.toggleTop)
 	did(&u.topRow, u.toggleTop)
-	did(&u.fitKey, u.toggleFill)
-	did(&u.shapeKey, func() {
-		h := int(float32(u.camRect.Dy())/gtx.Metric.PxPerDp + .5)
-		u.configure(func(t *tile) { t.Free, t.Height = !t.Free, h })
-	})
-	did(&u.infoKey, u.resize)
+	did(&u.infoKey, func() { u.resize(gtx) })
 	did(&u.popKey, u.popOut)
 	did(&u.fullKey, u.fullscreen)
 	did(&u.inKey, func() { u.zoomTo(u.zoom*1.25, u.camMiddle()) })
@@ -911,19 +1064,29 @@ func (u *ui) toggleTop() {
 	u.native.setOnTop(u.config().OnTop)
 }
 
-func (u *ui) toggleFill() {
-	u.pan = f32.Point{}
-	u.configure(func(t *tile) { t.Fill = !t.Fill })
-}
-
 // resize steps through small, medium and large.
-func (u *ui) resize() {
+func (u *ui) resize(gtx layout.Context) {
 	if u.full {
 		u.fullCards = !u.fullCards
 		return
 	}
 	u.configure(func(t *tile) { t.Size = (t.Size + 1) % 3 })
+	t := u.config()
+	u.say(gtx, sizeNames[t.Size]+": "+strings.ToLower(shows(t)))
 }
+
+// hush hides the camera's buttons, or brings them back, and says which.
+func (u *ui) hush(v sight) (hidden bool) {
+	if u.full {
+		u.fullQuiet = !u.fullQuiet
+		return u.fullQuiet
+	}
+	u.configure(func(t *tile) { t.Quiet = !t.Quiet })
+	return u.config().Quiet
+}
+
+// say puts a few words on the picture for a moment.
+func (u *ui) say(gtx layout.Context, s string) { u.note, u.noteAt = s, gtx.Now }
 
 // popOut gives the camera a widget of its own and leaves the print here.
 func (u *ui) popOut() {
@@ -950,7 +1113,7 @@ func (u *ui) fullscreen() {
 		return
 	}
 	u.full = !u.full
-	u.fullCards = false
+	u.fullCards, u.fullQuiet, u.note = false, false, ""
 	u.native.setFull(u.full)
 	u.zoom, u.pan = 1, f32.Point{}
 }

@@ -1,4 +1,4 @@
-// Bambu Porthole: a live window into a Bambu Lab printer.
+// Porthole for Bambu: a live window into a Bambu Lab printer.
 package main
 
 import (
@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 )
 
-const appName = "Bambu Porthole"
+const appName = "Porthole for Bambu"
 
 func main() {
 	if alreadyOpen() {

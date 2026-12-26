@@ -58,6 +58,7 @@ type shot struct {
 	phase phase
 	hover image.Point
 	set   func(u *ui)
+	free  room // beside it, in units
 }
 
 // TestLook draws the widgets to PNG files over a wallpaper, to look at.
@@ -75,9 +76,16 @@ func TestLook(t *testing.T) {
 		{name: "large", tile: cam(large)},
 		{name: "large-hover", tile: cam(large), hover: image.Pt(230, 200)},
 		{name: "small-hover", tile: cam(small), hover: image.Pt(230, 200)},
-		{name: "settings", tile: cam(large), set: func(u *ui) { u.show(sheetSettings) }},
-		{name: "add", tile: cam(large), set: func(u *ui) { u.show(sheetAdd) }},
-		{name: "change", tile: cam(large), set: func(u *ui) { u.change(false) }},
+		{name: "large-edge", tile: cam(large), hover: image.Pt(230, 200), set: func(u *ui) { u.edge = true }},
+		{name: "quiet", tile: tile{Printer: "S", Size: middle, Width: 400, Quiet: true}, hover: image.Pt(230, 200), set: func(u *ui) { u.note, u.noteAt = "Click again for the buttons", time.Now().Add(time.Second) }},
+		{name: "tiny-hover", tile: tile{Printer: "S", Size: small, Width: 240}, hover: image.Pt(130, 100)},
+		{name: "tiny-large", tile: tile{Printer: "S", Size: large, Width: 240}, hover: image.Pt(130, 100)},
+		{name: "settings", tile: cam(middle), free: room{right: 500, below: 800}, set: func(u *ui) { u.show(sheetSettings) }},
+		{name: "settings-left", tile: cam(small), free: room{left: 500, above: 250, below: 420}, set: func(u *ui) { u.show(sheetSettings) }},
+		{name: "settings-under", tile: cam(small), set: func(u *ui) { u.show(sheetSettings) }},
+		{name: "blind-settings", tile: blind(middle, 340), free: room{right: 500, below: 800}, set: func(u *ui) { u.show(sheetSettings) }},
+		{name: "add", tile: cam(large), free: room{right: 500, below: 800}, set: func(u *ui) { u.show(sheetAdd) }},
+		{name: "change", tile: cam(large), free: room{right: 500, below: 800}, set: func(u *ui) { u.change(false) }},
 		{name: "offline", tile: cam(large), phase: phaseAway},
 		{name: "switch", tile: cam(large), phase: phaseSwitch},
 		{name: "opening", tile: cam(large), phase: phaseOpening},
@@ -126,6 +134,7 @@ func lookShot(t testing.TB, s shot, still, wall *image.RGBA) *image.RGBA {
 	u.origin = image.Pt(120, 40)
 	u.desk.at = wall.Rect
 	u.desk.use(wall)
+	u.room = room{left: m.Dp(unit.Dp(s.free.left)), right: m.Dp(unit.Dp(s.free.right)), above: m.Dp(unit.Dp(s.free.above)), below: m.Dp(unit.Dp(s.free.below)), across: m.Dp(unit.Dp(s.free.left + s.free.right + 100))}
 	w := m.Dp(unit.Dp(s.tile.Width + 2*margin))
 	max := image.Pt(w, 2000)
 	var r input.Router
@@ -177,38 +186,44 @@ func TestEmblem(t *testing.T) {
 	if dir == "" {
 		t.Skip()
 	}
-	out := image.NewRGBA(image.Rect(0, 0, 1000, 560))
-	for y := 0; y < 560; y++ {
-		for x := 0; x < 1000; x++ {
-			c := byte(0xF0)
-			if x > 500 {
-				c = 0x20
-			}
-			copy(out.Pix[y*out.Stride+x*4:], []byte{c, c, c, 255})
+	// Each size as it is, and the small ones again enlarged so their pixels show.
+	out := image.NewRGBA(image.Rect(0, 0, 1500, 900))
+	for i := 0; i < len(out.Pix); i += 4 {
+		c := []byte{0x20, 0x20, 0x20, 255}
+		if i/4/1500 >= 450 {
+			c = []byte{0xEE, 0xF1, 0xF5, 255}
 		}
+		copy(out.Pix[i:], c)
 	}
-	x := 20
-	for _, n := range []int{400, 16, 24, 32, 48, 400, 16, 24, 32, 48} {
-		if x > 480 && x < 520 {
-			x = 520
-		}
-		e := emblem(n)
-		y := 20
-		if n < 100 {
-			y = 460
-		}
-		sub := out.SubImage(image.Rect(x, y, x+n, y+n)).(*image.RGBA)
-		tmp := image.NewRGBA(image.Rect(0, 0, n, n))
-		draw.Draw(tmp, tmp.Rect, out, image.Pt(x, y), draw.Src)
-		over(tmp, e)
-		draw.Draw(sub, sub.Rect, tmp, image.Point{}, draw.Src)
-		if n == 400 {
-			x -= 0
-		} else {
-			x += n + 20
-		}
-		if n == 48 {
-			x = 520
+	for half := range 2 {
+		x, big := 380, 380
+		for _, n := range []int{340, 16, 20, 24, 30, 32, 36, 48, 64} {
+			e := emblem(n)
+			at := image.Pt(x, 20+half*450)
+			if n == 340 {
+				at.X = 20
+			} else {
+				x += n + 24
+			}
+			put := func(at image.Point, k int) {
+				box := image.Rectangle{Min: at, Max: at.Add(image.Pt(n*k, n*k))}
+				tmp := image.NewRGBA(image.Rect(0, 0, n, n))
+				draw.Draw(tmp, tmp.Rect, out, at, draw.Src)
+				over(tmp, e)
+				for y := box.Min.Y; y < box.Max.Y; y++ {
+					for x := box.Min.X; x < box.Max.X; x++ {
+						if (image.Point{X: x, Y: y}).In(out.Rect) {
+							out.Set(x, y, tmp.At((x-at.X)/k, (y-at.Y)/k))
+						}
+					}
+				}
+			}
+			put(at, 1)
+			if n <= 36 {
+				k := 170 / n
+				put(image.Pt(big, 110+half*450), k)
+				big += n*k + 14
+			}
 		}
 	}
 	writePNG(dir+"/emblem.png", out)
@@ -228,7 +243,7 @@ func TestIcons(t *testing.T) {
 		}
 		return e
 	}
-	for _, n := range []int{16, 20, 24, 32, 40, 48, 64, 128, 256} {
+	for _, n := range []int{16, 20, 24, 30, 32, 36, 40, 48, 60, 64, 72, 128, 256} {
 		writePNG(fmt.Sprintf("winres/icon%d.png", n), icon(n))
 	}
 	writePNG("packaging/icon.png", icon(1024))

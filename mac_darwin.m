@@ -208,7 +208,7 @@ void macTray(void) {
 		tray = [PortholeTray new];
 		tray.item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
 		tray.item.button.image = mark();
-		tray.item.button.toolTip = @"Bambu Porthole";
+		tray.item.button.toolTip = @"Porthole for Bambu";
 		NSMenu *m = [NSMenu new];
 		m.delegate = tray;
 		m.autoenablesItems = NO;
@@ -241,7 +241,7 @@ void macTip(const char *s) {
 	onMain(^{
 		tray.line.title = t;
 		tray.line.hidden = tray.lineGap.hidden = t.length == 0;
-		tray.item.button.toolTip = t.length ? [@"Bambu Porthole\n" stringByAppendingString:t] : @"Bambu Porthole";
+		tray.item.button.toolTip = t.length ? [@"Porthole for Bambu\n" stringByAppendingString:t] : @"Porthole for Bambu";
 	});
 }
 
@@ -266,7 +266,7 @@ void macNotify(const char *title, const char *body) {
 
 int macKey(uint8_t *key, size_t n) {
 	@autoreleasepool {
-		NSDictionary *who = @{(id)kSecClass: (id)kSecClassGenericPassword, (id)kSecAttrService: @"Bambu Porthole",
+		NSDictionary *who = @{(id)kSecClass: (id)kSecClassGenericPassword, (id)kSecAttrService: @"Porthole for Bambu",
 			(id)kSecAttrAccount: @"settings key"};
 		NSMutableDictionary *ask = [who mutableCopy];
 		ask[(id)kSecReturnData] = @YES;
@@ -285,7 +285,7 @@ int macKey(uint8_t *key, size_t n) {
 		if (SecRandomCopyBytes(kSecRandomDefault, n, key) != errSecSuccess) return 0;
 		NSMutableDictionary *add = [who mutableCopy];
 		add[(id)kSecValueData] = [NSData dataWithBytes:key length:n];
-		add[(id)kSecAttrLabel] = @"Bambu Porthole";
+		add[(id)kSecAttrLabel] = @"Porthole for Bambu";
 		s = SecItemAdd((__bridge CFDictionaryRef)add, NULL);
 		if (s != errSecSuccess) fprintf(stderr, "Keychain: %d\n", (int)s);
 		return s == errSecSuccess;

@@ -129,7 +129,7 @@ func (u *ui) card(gtx layout.Context, id string, r image.Rectangle) {
 	if u.full { // over the picture itself
 		key.glow = u.glowTick
 		soft, sharp = u.camSoft, u.camMid
-	} else if u.camShown && u.camSoft.img != nil && float32(r.Min.Y-u.camRect.Max.Y) < 150*px {
+	} else if u.camShown && u.camSoft.img != nil && r.Min.Y >= u.camRect.Max.Y && float32(r.Min.Y-u.camRect.Max.Y) < 150*px {
 		key.glow = u.glowTick
 		cam, light, reach := u.camRect, u.camSoft, 150*px
 		glow = func(x, y, r, g, b float32) (float32, float32, float32) {

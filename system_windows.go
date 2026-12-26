@@ -70,5 +70,5 @@ const (
 	trayWords     = "It keeps an eye on the print from here. Right-click the icon by the clock to quit."
 	closeWords    = "Closing a widget only puts it away."
 	networkWords  = ""
-	shortcutWords = "Ctrl+Alt+P shows or hides your widgets. Scroll on the picture to zoom, double-click it for full screen."
+	shortcutWords = "Click the picture to hide its buttons or bring them back. Scroll on it to zoom, double-click for full screen. Ctrl+Alt+P shows or hides your widgets."
 )

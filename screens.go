@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"gioui.org/f32"
+	"gioui.org/io/event"
 	"gioui.org/io/key"
 	"gioui.org/io/pointer"
 	"gioui.org/layout"
@@ -65,6 +66,11 @@ func (u *ui) badge(gtx layout.Context, v sight, stale time.Duration) {
 	}
 	d := row(g, kids...)
 	call := rec.Stop()
+	if c := u.eases["corner"]; extra != "" && c != nil && c.goal > 0 && !u.full && d.Size.X+gtx.Dp(28+28+84) > u.camRect.Dx() {
+		rec = op.Record(gtx.Ops) // the buttons need the room
+		d = row(g, kids[:3]...)
+		call = rec.Stop()
+	}
 	h := gtx.Dp(34)
 	w := u.ease(gtx, "badge", float32(d.Size.X+gtx.Dp(28)), 260*time.Millisecond)
 	at := u.camRect.Min.Add(image.Pt(gtx.Dp(14), gtx.Dp(14)))
@@ -85,43 +91,44 @@ type tool struct {
 	wide string // words in place of an icon
 }
 
+// quiet says whether the camera's buttons were sent away by a click.
+func (u *ui) quiet(v sight) bool {
+	if v.pic == nil {
+		return false
+	}
+	return u.full && u.fullQuiet || !u.full && v.tile.Quiet
+}
+
 // tools are the drops that come with the mouse: they start as one and part.
 func (u *ui) tools(gtx layout.Context, v sight) {
-	left := u.near(gtx, v.pic == nil || u.open == sheetSettings)
+	left := !u.quiet(v) && u.near(gtx, v.pic == nil)
 	t := u.ease(gtx, "tools", on(left), 320*time.Millisecond)
+	bottom := u.camRect.Max.Y - gtx.Dp(14)
 	if t <= .01 {
+		u.toast(gtx, bottom)
 		return
 	}
-	defer paint.PushOpacity(gtx.Ops, min(1, t*1.6)).Pop()
+	fade := paint.PushOpacity(gtx.Ops, min(1, t*1.6))
 
-	size := unit.Dp(36)
-	narrow := u.camRect.Dx() < gtx.Dp(384)
-	if narrow {
+	size, pad, between := unit.Dp(36), gtx.Dp(4), gtx.Dp(9)
+	wide := u.camRect.Dx()
+	switch {
+	case wide < gtx.Dp(300):
+		size, between = 28, gtx.Dp(6)
+	case wide < gtx.Dp(384):
 		size = 32
 	}
 	var groups [][]tool
 	if v.pic != nil {
-		fit, tip := "crop", "Fill the card"
-		if v.tile.Fill {
-			tip = "Show the whole picture"
-		}
-		hold, holdTip := "lock", "Free the shape"
-		if v.tile.Free {
-			hold, holdTip = "lock-open", "Keep the picture's shape"
-		}
-		look := []tool{}
-		if u.full || v.tile.Free {
-			look = append(look, tool{b: &u.fitKey, icon: fit, lit: v.tile.Fill, tip: tip})
-		}
 		if !u.full {
-			look = append(look, tool{b: &u.shapeKey, icon: hold, tip: holdTip}, tool{b: &u.topKey, icon: "pin", lit: v.tile.OnTop, tip: "Keep on top"})
+			groups = append(groups, []tool{{b: &u.topKey, icon: "pin", lit: v.tile.OnTop, tip: "Keep on top"}})
 		}
 		zoom := []tool{{b: &u.outKey, icon: "minus", tip: "Zoom out"}}
-		if u.zoom > 1 {
+		if u.zoom > 1 && wide >= gtx.Dp(330) {
 			zoom = append(zoom, tool{b: &u.resetKey, wide: fmt.Sprintf("%.1f×", u.zoom), tip: "Whole picture"})
 		}
 		zoom = append(zoom, tool{b: &u.inKey, icon: "plus", tip: "Zoom in"})
-		groups = append(groups, look, zoom)
+		groups = append(groups, zoom)
 	}
 	last := []tool{}
 	if v.pic != nil {
@@ -129,20 +136,19 @@ func (u *ui) tools(gtx layout.Context, v sight) {
 		if u.full {
 			full, tip = "minimize", "Leave full screen"
 		}
-		if v.tile.Size != small && !u.full && u.camRect.Dx() >= gtx.Dp(370) {
+		if v.tile.Size != small && !u.full && wide >= gtx.Dp(370) {
 			last = append(last, tool{b: &u.popKey, icon: "picture-in-picture-2", tip: "Pop the camera out"})
 		}
-		size := [3]string{"Small: show the print", "Medium: show everything", "Large: camera only"}[v.tile.Size]
+		more := [3]string{"Show the print too", "Show everything", "Show only the camera"}[v.tile.Size]
 		if u.full {
-			size = "Print details"
+			more = "Print details"
 		}
-		last = append(last, tool{b: &u.infoKey, icon: "rows-2", lit: u.full && u.fullCards, tip: size}, tool{b: &u.fullKey, icon: full, tip: tip})
+		last = append(last, tool{b: &u.infoKey, icon: "rows-2", lit: u.full && u.fullCards, tip: more}, tool{b: &u.fullKey, icon: full, tip: tip})
 	}
 	last = append(last, tool{b: &u.gearKey, icon: "settings-2", lit: u.open == sheetSettings, tip: "Settings"})
 	groups = append(groups, last)
 
 	px := func(d unit.Dp) int { return gtx.Dp(d) }
-	pad, between := px(4), px(9)
 	widths := make([]int, len(groups))
 	total := between * (len(groups) - 1)
 	for i, g := range groups {
@@ -172,6 +178,7 @@ func (u *ui) tools(gtx layout.Context, v sight) {
 		x += widths[i] + between
 	}
 	u.drop(gtx, "tools", shape, 14)
+	u.glassArea(gtx, image.Rect(int(mid)-total/2, y, int(mid)-total/2+total, y+h))
 	tip, tipAt := "", 0
 	for i, g := range groups {
 		kx := spots[i].at + pad
@@ -196,9 +203,33 @@ func (u *ui) tools(gtx layout.Context, v sight) {
 			kx += w
 		}
 	}
-	if tip != "" && t > .9 {
+	fade.Pop()
+	if !u.toast(gtx, y-px(10)) && tip != "" && t > .9 {
 		u.tip(gtx, tip, tipAt, y-px(10))
 	}
+}
+
+// glassArea keeps clicks beside a button from reaching the picture.
+func (u *ui) glassArea(gtx layout.Context, r image.Rectangle) {
+	defer clip.UniformRRect(r, r.Dy()/2).Push(gtx.Ops).Pop()
+	event.Op(gtx.Ops, &u.glassTag)
+	pointer.CursorDefault.Add(gtx.Ops)
+}
+
+// toast shows what was just said, and fades.
+func (u *ui) toast(gtx layout.Context, bottom int) bool {
+	const stay = 2 * time.Second
+	left := stay - gtx.Now.Sub(u.noteAt)
+	t := u.ease(gtx, "toast", on(u.note != "" && left > 0), 220*time.Millisecond)
+	if u.note == "" || left <= 0 && t <= .01 {
+		return false
+	}
+	if left > 0 {
+		gtx.Execute(op.InvalidateCmd{At: gtx.Now.Add(left)})
+	}
+	defer paint.PushOpacity(gtx.Ops, t).Pop()
+	u.tip(gtx, u.note, (u.camRect.Min.X+u.camRect.Max.X)/2, bottom)
+	return true
 }
 
 func (u *ui) tip(gtx layout.Context, s string, x, bottom int) {
@@ -216,15 +247,46 @@ func (u *ui) tip(gtx layout.Context, s string, x, bottom int) {
 }
 
 // corner holds what a title bar would: put away, and close.
-func (u *ui) corner(gtx layout.Context) {
+func (u *ui) corner(gtx layout.Context, v sight) {
 	if !u.full {
-		u.handles(gtx, u.camRect, []tool{{b: &u.minKey, icon: "minus"}, {b: &u.closeKey, icon: "x"}}, u.near(gtx, false))
+		u.handles(gtx, u.camRect, []tool{{b: &u.minKey, icon: "minus"}, {b: &u.closeKey, icon: "x"}}, !u.quiet(v) && u.near(gtx, false))
 	}
+}
+
+// grip is the mark in the camera's corner that says it can be pulled bigger.
+// It comes with the mouse even when the buttons were sent away.
+func (u *ui) grip(gtx layout.Context) {
+	if u.full {
+		return
+	}
+	t := u.ease(gtx, "grip", on(u.edge || u.near(gtx, false)), 260*time.Millisecond)
+	hot := u.ease(gtx, "grip hot", on(u.edge), quick)
+	if t <= .01 {
+		return
+	}
+	px := gtx.Metric.PxPerDp
+	end := pt(u.camRect.Max)
+	in, r := 8*px, 13*px
+	arc := func(width float32, c rgba) {
+		var p clip.Path
+		p.Begin(gtx.Ops)
+		p.MoveTo(f32.Pt(end.X-in, end.Y-in-r))
+		k := r * .5523
+		p.CubeTo(f32.Pt(end.X-in, end.Y-in-r+k), f32.Pt(end.X-in-r+k, end.Y-in), f32.Pt(end.X-in-r, end.Y-in))
+		paint.FillShape(gtx.Ops, c, clip.Stroke{Path: p.End(), Width: width}.Op())
+		for _, at := range []f32.Point{{X: end.X - in, Y: end.Y - in - r}, {X: end.X - in - r, Y: end.Y - in}} { // round ends
+			h := width / 2
+			paint.FillShape(gtx.Ops, c, clip.Ellipse(image.Rect(int(at.X-h+.5), int(at.Y-h+.5), int(at.X+h+.5), int(at.Y+h+.5))).Op(gtx.Ops))
+		}
+	}
+	defer paint.PushOpacity(gtx.Ops, t).Pop()
+	arc((4.6+1.2*hot)*px, rgba{A: 0x50})
+	arc((2.8+1.2*hot)*px, white(uint8(0xD8+0x27*hot)))
 }
 
 // cardCorner is the same for a widget without a camera.
 func (u *ui) cardCorner(gtx layout.Context, r image.Rectangle) {
-	if u.open == sheetNone && u.eng.Load() != nil {
+	if (u.open == sheetNone || u.aside) && u.eng.Load() != nil {
 		u.handles(gtx, r, []tool{{b: &u.infoKey, icon: "rows-2"}, {b: &u.gearKey, icon: "settings-2"}, {b: &u.closeKey, icon: "x"}}, u.near(gtx, false))
 	}
 }
@@ -234,6 +296,10 @@ func (u *ui) cardCorner(gtx layout.Context, r image.Rectangle) {
 func (u *ui) near(gtx layout.Context, always bool) bool {
 	const stay = 2200 * time.Millisecond
 	left := stay - gtx.Now.Sub(u.moved)
+	if (u.over || u.onGlass || u.edge) && !u.full {
+		gtx.Execute(op.InvalidateCmd{At: gtx.Now.Add(time.Second)}) // to look again
+		return true
+	}
 	for _, b := range u.keys() {
 		if b.Hovered() {
 			left = stay
@@ -267,6 +333,7 @@ func (u *ui) handles(gtx layout.Context, r image.Rectangle, list []tool, show bo
 		shape = append(shape, blob{x, y, s / 2, s / 2, s / 2})
 	}
 	u.drop(gtx, "corner", shape, 12)
+	u.glassArea(gtx, image.Rect(int(shape[0].cx-s/2), int(y-s/2), int(last+s/2), int(y+s/2)))
 	for i, k := range list {
 		o := op.Offset(image.Pt(int(shape[i].cx-s/2), int(y-s/2))).Push(gtx.Ops)
 		u.key(k.b, k.icon, k.lit, 34)(gtx)
@@ -589,11 +656,20 @@ func (u *ui) settingsCard(v sight) layout.Widget {
 		line := func(b *widget.Clickable, icon string, c rgba, name, about string, right layout.Widget) layout.FlexChild {
 			return layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return b.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					return layout.Inset{Top: 11, Bottom: 11}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					in := unit.Dp(11)
+					if u.tight {
+						in = 7
+					}
+					return layout.Inset{Top: in, Bottom: in}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 						gtx.Constraints.Min.X = gtx.Constraints.Max.X
 						return row(gtx, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 							return well(gtx, alpha(c, 0x16), layout.UniformInset(8), u.icon(icon, 17, c))
 						}), hgap(12), layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+							if u.tight {
+								d := u.label(14.5, name, paper, bold)(gtx)
+								d.Size.X = gtx.Constraints.Max.X
+								return d
+							}
 							return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 								layout.Rigid(u.label(14.5, name, paper, bold)), gap(2), layout.Rigid(u.prose(12.5, about, mist, normal, text.Start)))
 						}), hgap(12), layout.Rigid(right))
@@ -610,22 +686,26 @@ func (u *ui) settingsCard(v sight) layout.Widget {
 		if !v.alone {
 			last = line(&u.removeRow, "x", coral, "Remove widget", "Your other widgets stay.", more("Remove"))
 		}
+		where := "Printer"
+		if u.tight {
+			where += " at " + v.t.host
+		}
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 			layout.Rigid(apart(u.label(19, "Settings", paper, bold), func(gtx layout.Context) layout.Dimensions {
 				return u.key(&u.doneBtn, "x", false, 30)(gtx)
-			}, layout.Middle)), gap(4),
-			layout.Rigid(u.sizePick(&u.sizes, v.tile.Size, v.tile.Blind)), gap(8),
+			}, layout.Middle)), gap(8),
+			layout.Rigid(u.sizePick(&u.sizes, v.tile, v)), gap(8),
 			line(&u.blindRow, "video", sky, "Show the camera", "In this widget.", u.toggle(!v.tile.Blind, &u.blindRow)),
 			layout.Rigid(hairline),
 			line(&u.alertsRow, "bell", leaf, "Print alerts", "Finished, failed, paused, or a problem.", u.toggle(!v.set.AlertsOff, &u.alertsRow)),
 			layout.Rigid(hairline),
-			line(&u.keepRow, "clock", sky, "Camera on while printing", "Ready at once, even after being hidden.", u.toggle(v.set.KeepAlive, &u.keepRow)),
+			line(&u.keepRow, "clock", sky, "Camera on while printing", "So it opens at once after hiding.", u.toggle(v.set.KeepAlive, &u.keepRow)),
 			layout.Rigid(hairline),
 			line(&u.topRow, "pin", violet, "Keep on top", "Stays above your other windows.", u.toggle(v.tile.OnTop, &u.topRow)),
 			layout.Rigid(hairline),
 			line(&u.addRow, "plus", leaf, "Add a widget", "Any size, with or without the camera.", more("")),
 			layout.Rigid(hairline),
-			line(&u.changeRow, "printer", amber, "Printer", "At "+v.t.host, more("Change")),
+			line(&u.changeRow, "printer", amber, where, "At "+v.t.host, more("Change")),
 			layout.Rigid(hairline),
 			last,
 			gap(4), layout.Rigid(u.prose(12.5, shortcutWords, faint, normal, text.Start)))
@@ -697,7 +777,7 @@ func (u *ui) setupCard(v sight) layout.Widget {
 			})
 		}
 		badCode := v.phase == phaseCode && !v.choosing
-		if !u.camShown {
+		if !u.camShown && !u.aside {
 			add(layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				s := gtx.Dp(60)
 				k := float32(s) / float32(u.mark.Size().X)
@@ -901,7 +981,7 @@ func (u *ui) addCard(v sight) layout.Widget {
 		n := u.newTile
 		kids := []layout.FlexChild{
 			layout.Rigid(u.label(19, "Add a widget", paper, bold)), gap(14),
-			layout.Rigid(u.sizePick(&u.looks, n.Size, n.Blind)), gap(6),
+			layout.Rigid(u.sizePick(&u.looks, n, v)), gap(6),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return u.camRow.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 					return layout.Inset{Top: 11, Bottom: 11}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -924,37 +1004,74 @@ func (u *ui) addCard(v sight) layout.Widget {
 	}
 }
 
-// sizePick shows the three sizes as little drawings of themselves.
-func (u *ui) sizePick(b *[3]widget.Clickable, now int, blind bool) layout.Widget {
+var sizeNames = [3]string{"Small", "Medium", "Large"}
+
+// shows says in a word or two what a widget of this size has on it.
+func shows(t tile) string {
+	if t.Blind {
+		return [3]string{"Time left", "Print details", "Print + temps"}[t.Size]
+	}
+	return [3]string{"Camera only", "Camera + print", "Everything"}[t.Size]
+}
+
+// about says the same in a sentence.
+func about(t tile) string {
+	if t.Blind {
+		return [3]string{
+			"Just the percent and the time left.",
+			"The print's name, percent, time left and layers.",
+			"The print, temperatures and AMS filament.",
+		}[t.Size]
+	}
+	return [3]string{
+		"Just the picture, with nothing under it.",
+		"The picture, with the print's percent, time left and layers under it.",
+		"The picture, the print, temperatures and AMS filament.",
+	}[t.Size]
+}
+
+// sizePick shows what each size has on it, as a little drawing and in words.
+func (u *ui) sizePick(b *[3]widget.Clickable, now tile, v sight) layout.Widget {
 	return func(gtx layout.Context) layout.Dimensions {
 		var kids []layout.FlexChild
-		for i, name := range []string{"Small", "Medium", "Large"} {
+		for i, name := range sizeNames {
 			if i > 0 {
 				kids = append(kids, hgap(8))
 			}
 			kids = append(kids, layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 				return b[i].Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					t := u.ease(gtx, &b[i], on(i == now), quick)
+					t := u.ease(gtx, &b[i], on(i == now.Size), quick)
 					h := u.ease(gtx, [2]any{&b[i], "over"}, on(b[i].Hovered()), quick)
-					size := image.Pt(gtx.Constraints.Max.X, gtx.Dp(104))
+					size := image.Pt(gtx.Constraints.Max.X, gtx.Dp(120))
 					r := image.Rectangle{Max: size}
 					fillRound(gtx.Ops, r, gtx.Dp(16), mix(white(uint8(0x06+0x05*h)), alpha(leaf, 0x14), t))
 					if t > 0 {
 						paint.FillShape(gtx.Ops, alpha(leaf, uint8(0xD0*t)), clip.Stroke{Path: clip.UniformRRect(r, gtx.Dp(16)).Path(gtx.Ops), Width: gtx.Metric.PxPerDp * 1.5}.Op())
 					}
-					miniature(gtx, image.Rect(0, gtx.Dp(9), size.X, gtx.Dp(76)), i, blind)
-					o := op.Offset(image.Pt(0, gtx.Dp(79))).Push(gtx.Ops)
-					g := gtx
-					g.Constraints = layout.Exact(image.Pt(size.X, gtx.Dp(18)))
-					layout.Center.Layout(g, u.label(12.5, name, mix(mist, paper, t), bold))
-					o.Pop()
+					miniature(gtx, image.Rect(0, gtx.Dp(9), size.X, gtx.Dp(76)), i, now.Blind)
+					line := func(y unit.Dp, w layout.Widget) {
+						defer op.Offset(image.Pt(0, gtx.Dp(y))).Push(gtx.Ops).Pop()
+						g := gtx
+						g.Constraints = layout.Exact(image.Pt(size.X, gtx.Dp(17)))
+						layout.Center.Layout(g, w)
+					}
+					line(79, u.label(12.5, name, mix(mist, paper, t), bold))
+					line(96, u.label(11.5, shows(tile{Size: i, Blind: now.Blind}), mix(alpha(mist, 0xB8), mist, t), medium))
 					defer clip.Rect{Max: size}.Push(gtx.Ops).Pop()
 					pointer.CursorPointer.Add(gtx.Ops)
 					return layout.Dimensions{Size: size}
 				})
 			}))
 		}
-		return layout.Flex{}.Layout(gtx, kids...)
+		say := about(now)
+		if now.Size == large && b == &u.sizes && !(v.job.fresh(gtx.Now) && (len(v.job.nozzles) > 0 || len(v.job.ams) > 0)) {
+			say += " The printer isn't sharing the last two right now."
+		}
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			layout.Rigid(u.label(13, "What this widget shows", mist, medium)), gap(9),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions { return layout.Flex{}.Layout(gtx, kids...) }), gap(10),
+			layout.Rigid(u.prose(13, say, paper, normal, text.Start)), gap(4),
+			layout.Rigid(u.prose(12.5, "To make it bigger or smaller, drag "+map[bool]string{false: "any edge or corner.", true: "either side."}[now.Blind], mist, normal, text.Start)))
 	}
 }
 

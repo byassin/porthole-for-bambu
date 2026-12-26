@@ -81,6 +81,9 @@ func (n *nativeWindow) close() {
 }
 
 func (n *nativeWindow) setFull(on bool) {
+	if n.win == nil { // nothing on the screen, as in tests
+		return
+	}
 	if on {
 		n.win.Option(app.Fullscreen.Option())
 	} else {

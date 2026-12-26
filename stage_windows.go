@@ -47,7 +47,6 @@ var (
 	procKillTimer         = user32.NewProc("KillTimer")
 	procSetCapture        = user32.NewProc("SetCapture")
 	procReleaseCapture    = user32.NewProc("ReleaseCapture")
-	procSendMessage       = user32.NewProc("SendMessageW")
 	procTranslateMessage  = user32.NewProc("TranslateMessage")
 	procPostQuit          = user32.NewProc("PostQuitMessage")
 	procDestroyWindow     = user32.NewProc("DestroyWindow")
@@ -57,6 +56,7 @@ var (
 	procSetCursor         = user32.NewProc("SetCursor")
 	procGetKeyState       = user32.NewProc("GetKeyState")
 	procMonitorFromWindow = user32.NewProc("MonitorFromWindow")
+	procWindowFromPoint   = user32.NewProc("WindowFromPoint")
 	procMonitorFromPoint  = user32.NewProc("MonitorFromPoint")
 	procGetMonitorInfo    = user32.NewProc("GetMonitorInfoW")
 	procGetDpiForWindow   = user32.NewProc("GetDpiForWindow")
@@ -83,39 +83,46 @@ type nativeWindow struct {
 	calls   chan func()
 
 	// The rest belongs to the window's own thread.
-	u        *ui
-	router   input.Router
-	ops      op.Ops
-	gpu      *headless.Window
-	gpuSize  image.Point
-	shot     *image.RGBA
-	dc, dib  uintptr
-	bits     []byte
-	dibSize  image.Point
-	at       image.Point // the top left corner on the desktop
-	size     image.Point
-	scale    float32
-	busy     bool // drawing right now
-	last     time.Time
-	started  time.Time
-	timer    bool
-	over     bool // the mouse is on it
-	buttons  pointer.Buttons
-	wheel    float32
-	sel      key.Range
-	high     uint16 // the first half of a character outside the basic plane
-	cursor   uintptr
-	home     image.Point // where it was before full screen
-	full     bool
-	pull     uintptr // the edge being dragged
-	pullFrom [2]image.Point
-	pullWide int
-	pullHigh int
-	failures int
-	frames   int
-	atRight  bool
-	restX    int // where the person put it
-	restY    int
+	u                  *ui
+	router             input.Router
+	ops                op.Ops
+	gpu                *headless.Window
+	gpuSize            image.Point
+	shot               *image.RGBA
+	dc, dib            uintptr
+	bits               []byte
+	dibSize            image.Point
+	at                 image.Point // the top left corner on the desktop
+	size               image.Point
+	scale              float32
+	busy               bool // drawing right now
+	last               time.Time
+	started            time.Time
+	timer              bool
+	over               bool // the mouse is on it
+	buttons            pointer.Buttons
+	wheel              float32
+	sel                key.Range
+	high               uint16 // the first half of a character outside the basic plane
+	cursor             uintptr
+	home               image.Point // where it was before full screen
+	full               bool
+	pull               uintptr // the edge being dragged
+	pullFrom           image.Point
+	pullWide           int
+	pullMain           image.Rectangle // the widget as it was then, with its margins
+	carried            bool            // by the mouse, right now
+	pressed            image.Point     // where the button went down, on the screen
+	carryFrom, carryAt image.Point     // the mouse and the window when that began
+	mainSize           image.Point     // the widget without the sheet beside it, with its margins
+	shift              image.Point     // where that starts in the window
+	raised             bool            // above the others while a sheet is open
+	edgeSeen           bool            // Windows will say when the mouse leaves the edge
+	failures           int
+	frames             int
+	atRight            bool
+	restX              int // where the person put it
+	restY              int
 }
 
 var stages = make(map[uintptr]*nativeWindow) // by window; see stageLock
@@ -349,42 +356,64 @@ func (n *nativeWindow) setOnTop(on bool) {
 	})
 }
 
-// drag lets the mouse carry the window, as if it had been taken by its title.
+// drag lets the mouse carry the window.
 func (n *nativeWindow) drag() { procPostMessage.Call(n.hwnd.Load(), wmMove, 0, 0) }
 
-func (n *nativeWindow) setFull(on bool) {
-	n.do(func() {
-		n.full = on
-		after := ^uintptr(1)
-		if on || n.u.config().OnTop { // above the taskbar while it fills the screen
-			after = ^uintptr(0)
-		}
-		procSetWindowPos.Call(n.hwnd.Load(), after, 0, 0, 0, 0, 0x1|0x2|0x10)
-		if on {
-			n.home = n.at
-			whole, _ := n.monitor()
-			n.at = whole.Min
-		} else {
-			n.at, n.size = n.home, image.Point{}
-		}
-		n.draw()
-	})
+// setFull has the next frame fill the screen, or stop filling it.
+func (n *nativeWindow) setFull(bool) { n.invalidate() }
+
+func (n *nativeWindow) turnFull(on bool) {
+	n.full = on
+	after := ^uintptr(1)
+	if on || n.u.config().OnTop { // above the taskbar while it fills the screen
+		after = ^uintptr(0)
+	}
+	if on {
+		n.home = n.main()
+		whole, _ := n.monitor()
+		n.at = whole.Min
+	} else {
+		n.at, n.size, n.shift = n.home, image.Point{}, image.Point{}
+	}
+	n.draw()
+	procSetWindowPos.Call(n.hwnd.Load(), after, 0, 0, 0, 0, 0x1|0x2|0x10)
 }
 
 // beside finds a place for a new widget next to this one. It is called from
 // the window's own thread.
 func (n *nativeWindow) beside(t tile) []int {
 	_, in := n.monitor()
+	at := n.main()
 	w := int(float32(t.Width+2*margin) * n.scale)
 	lap := int((2*margin - cardGap) * n.scale) // their shadows may cross
-	x := n.at.X + int(float32(n.u.config().Width+2*margin)*n.scale) - lap
+	x := at.X + int(float32(n.u.config().Width+2*margin)*n.scale) - lap
 	if x+w > in.Max.X {
-		x = n.at.X - w + lap
+		x = at.X - w + lap
 	}
 	if x < in.Min.X-int(margin*n.scale) {
-		x = n.at.X + int(40*n.scale)
+		x = at.X + int(40*n.scale)
 	}
-	return []int{x, n.at.Y}
+	return []int{x, at.Y}
+}
+
+// main is where the widget itself starts, whatever stands beside it.
+func (n *nativeWindow) main() image.Point { return n.at.Add(n.shift) }
+
+// look tells the widget how much of the screen is free around it.
+func (n *nativeWindow) look(in image.Rectangle) {
+	r := &n.u.room
+	r.hold = n.pull != 0 || n.carried
+	if r.hold {
+		return
+	}
+	m := int(margin * n.scale)
+	at := image.Pt(n.restX, n.restY)
+	if n.mainSize != (image.Point{}) {
+		at = n.main()
+	}
+	box := image.Rectangle{Min: at, Max: at.Add(n.mainSize)}.Inset(m)
+	box.Max.X = max(box.Max.X, box.Min.X+int(float32(n.u.config().Width)*n.scale))
+	*r = room{left: box.Min.X - in.Min.X, right: in.Max.X - box.Max.X, above: box.Min.Y - in.Min.Y, below: in.Max.Y - box.Min.Y, across: in.Dx()}
 }
 
 // ---- Drawing
@@ -400,6 +429,10 @@ func (n *nativeWindow) release() {
 func (n *nativeWindow) draw() {
 	if n.busy || n.hidden() && n.size.X > 1 {
 		n.waiting.Store(false)
+		return
+	}
+	if n.u.full != n.full {
+		n.turnFull(n.u.full)
 		return
 	}
 	n.busy = true
@@ -418,7 +451,23 @@ func (n *nativeWindow) draw() {
 	}
 	n.ops.Reset()
 	gtx := layout.Context{Ops: &n.ops, Now: start, Metric: m, Source: n.router.Source(), Constraints: layout.Exact(room)}
+	n.look(in)
+	n.gone()
+	wide := n.u.width()
 	size := n.u.frame(gtx)
+	if n.u.width() != wide {
+		n.u.ask()
+	}
+	if n.full {
+		n.raised = false
+	} else if n.raised != n.u.aside { // no other widget may hide an open sheet
+		n.raised = n.u.aside
+		after := ^uintptr(1)
+		if n.raised || n.u.config().OnTop {
+			after = ^uintptr(0)
+		}
+		procSetWindowPos.Call(n.hwnd.Load(), after, 0, 0, 0, 0, 0x1|0x2|0x10)
+	}
 	n.router.Frame(&n.ops)
 	n.sel = n.router.EditorState().Selection.Range
 	n.clipboard()
@@ -473,20 +522,42 @@ func (n *nativeWindow) paint(size image.Point) error {
 	}
 	flatten(n.bits, n.shot.Pix, size.X, size.Y, n.shot.Stride)
 
+	m := int(margin*n.scale + .5)
+	shift, main := n.u.shift, n.u.mainRect.Size().Add(image.Pt(2*m, 2*m))
+	changed := size != n.size || shift != n.shift || main != n.mainSize
+	place := true
+	switch {
+	case n.full:
+	case n.pull != 0: // the sides that aren't pulled stay where they were
+		at := n.pullMain.Min
+		if n.pull == 10 || n.pull == 13 || n.pull == 16 {
+			at.X = n.pullMain.Max.X - main.X
+		}
+		if n.pull == 12 || n.pull == 13 || n.pull == 14 {
+			at.Y = n.pullMain.Max.Y - main.Y
+		}
+		n.at = at.Sub(shift)
+	case n.carried:
+		place = false
+	case changed:
+		// A widget that grows stays on the screen, and goes back when it can.
+		_, in := n.monitor()
+		x, y := n.restX-shift.X, n.restY-shift.Y
+		n.at = image.Pt(max(min(x, in.Max.X+m-size.X), min(x, in.Min.X-m)), max(min(y, in.Max.Y+m-size.Y), min(y, in.Min.Y-m)))
+	default:
+		place = false // it may be on its way somewhere with the mouse
+	}
+	if !n.full {
+		n.shift, n.mainSize = shift, main
+	}
 	pos, sz, src := [2]int32{int32(n.at.X), int32(n.at.Y)}, [2]int32{int32(size.X), int32(size.Y)}, [2]int32{}
 	blend := uint32(0xFF<<16 | 1<<24) // as solid as each pixel says
 	where := uintptr(unsafe.Pointer(&pos))
-	if size == n.size && !n.full && n.pull == 0 {
-		where = 0 // it may be on its way somewhere with the mouse
+	if !place {
+		where = 0
 	}
-	if size != n.size && !n.full && n.pull == 0 {
-		// A widget that grows stays on the screen, and goes back when it can.
-		_, in := n.monitor()
-		m := int(margin * n.scale)
-		y := max(min(n.restY, in.Max.Y+m-size.Y), min(n.restY, in.Min.Y-m))
-		x := max(min(n.restX, in.Max.X+m-size.X), min(n.restX, in.Min.X-m))
-		n.at = image.Pt(x, y)
-		pos = [2]int32{int32(x), int32(y)}
+	if n.at != n.u.origin {
+		n.u.ask() // the glass should see what's behind it there
 	}
 	n.size = size
 	r, _, err := procUpdateLayered.Call(n.hwnd.Load(), 0, where, uintptr(unsafe.Pointer(&sz)), n.dc, uintptr(unsafe.Pointer(&src)), 0, uintptr(unsafe.Pointer(&blend)), 2)
@@ -595,10 +666,12 @@ func (n *nativeWindow) handle(hwnd uintptr, msg uint32, wp, lp uintptr) (uintptr
 		}
 	case wmMove:
 		n.queue(pointer.Event{Kind: pointer.Cancel, Source: pointer.Mouse})
+		if n.buttons == 0 { // let go already
+			break
+		}
 		n.buttons = 0
-		procReleaseCapture.Call()
-		procSendMessage.Call(hwnd, 0xA1, 2, 0) // carried by the title it doesn't have
-		n.settled()
+		n.carried, n.carryFrom, n.carryAt = true, n.pressed, n.at
+		n.carry()
 	case 0x0003: // moved
 		if n.pull == 0 && !n.full && !n.hidden() {
 			at := image.Pt(low(lp), high(lp))
@@ -611,30 +684,39 @@ func (n *nativeWindow) handle(hwnd uintptr, msg uint32, wp, lp uintptr) (uintptr
 		return n.part(image.Pt(low(lp), high(lp))), true
 	case 0x00A1: // pressed on an edge
 		if wp >= 10 && wp <= 17 {
-			n.pull = wp
-			n.pullFrom = [2]image.Point{{low(lp), high(lp)}, n.at}
-			t := n.u.config()
-			n.pullWide, n.pullHigh = t.Width, n.u.camRect.Dy()
-			n.pullFrom[1] = n.at
+			n.pull, n.pullFrom, n.pullWide = wp, mouse(), n.u.config().Width
+			n.pullMain = image.Rectangle{Min: n.main(), Max: n.main().Add(n.mainSize)}
 			procSetCapture.Call(hwnd)
 			return 0, true
 		}
 		return 0, false
+	case 0x00A0: // over an edge: its mark lights up
+		if !n.edgeSeen {
+			n.edgeSeen = true
+			trackMouse(hwnd, 2|0x10)
+		}
+		n.lit(wp >= 10 && wp <= 17)
+		return 0, false
+	case 0x02A2: // off it again
+		n.edgeSeen = false
+		if n.pull == 0 {
+			n.u.moved = time.Now().Add(-1800 * time.Millisecond)
+			n.lit(false)
+		}
 	case 0x0200: // mouse moved
 		p := image.Pt(low(lp), high(lp))
 		if n.pull != 0 {
-			n.stretch(p.Add(n.at))
+			n.stretch(mouse())
+			return 0, true
+		}
+		if n.carried {
+			n.carry()
 			return 0, true
 		}
 		if !n.over {
 			n.over = true
-			track := struct {
-				size, flags uint32
-				hwnd        uintptr
-				hover       uint32
-			}{flags: 2, hwnd: hwnd}
-			track.size = uint32(unsafe.Sizeof(track))
-			procTrackMouse.Call(uintptr(unsafe.Pointer(&track)))
+			trackMouse(hwnd, 2)
+			n.lit(false)
 			n.pointer(pointer.Move, p)
 			break
 		}
@@ -654,11 +736,18 @@ func (n *nativeWindow) handle(hwnd uintptr, msg uint32, wp, lp uintptr) (uintptr
 				procSetCapture.Call(hwnd)
 			}
 			n.buttons |= b
+			n.pressed = mouse()
 			n.pointer(pointer.Press, p)
 			break
 		}
 		if n.pull != 0 {
 			n.pull = 0
+			procReleaseCapture.Call()
+			n.sized()
+			return 0, true
+		}
+		if n.carried {
+			n.carried = false
 			procReleaseCapture.Call()
 			n.settled()
 			return 0, true
@@ -678,6 +767,10 @@ func (n *nativeWindow) handle(hwnd uintptr, msg uint32, wp, lp uintptr) (uintptr
 		}
 		if n.pull != 0 {
 			n.pull = 0
+			n.sized()
+		}
+		if n.carried {
+			n.carried = false
 			n.settled()
 		}
 	case 0x020A: // wheel
@@ -688,6 +781,11 @@ func (n *nativeWindow) handle(hwnd uintptr, msg uint32, wp, lp uintptr) (uintptr
 	case 0x0020: // cursor
 		if low(lp) == 1 {
 			procSetCursor.Call(n.cursor)
+			return 1, true
+		}
+		if id := edgeCursors[low(lp)]; id != 0 {
+			c, _, _ := procLoadCursor.Call(0, id)
+			procSetCursor.Call(c)
 			return 1, true
 		}
 		return 0, false
@@ -717,10 +815,15 @@ func (n *nativeWindow) handle(hwnd uintptr, msg uint32, wp, lp uintptr) (uintptr
 	case 0x0007, 0x0008: // focus came, or went
 		n.queue(key.FocusEvent{Focus: msg == 7})
 	case 0x02E0: // another scale: moved to another screen, or the setting changed
+		old := n.scale
 		n.rescale()
 		r := (*rect)(ptr(lp))
 		n.at = image.Pt(int(r.left), int(r.top))
-		n.size, n.restX, n.restY = image.Point{}, n.at.X, n.at.Y
+		n.shift = image.Pt(int(float32(n.shift.X)*n.scale/old), int(float32(n.shift.Y)*n.scale/old))
+		n.size, n.restX, n.restY = image.Point{}, n.main().X, n.main().Y
+		if n.carried { // it crossed to another screen: keep it under the mouse
+			n.carryFrom, n.carryAt = mouse(), n.at
+		}
 		n.u.ask()
 	case 0x001A, 0x007E: // the wallpaper or the screens may have changed
 		n.u.desk.again()
@@ -756,13 +859,24 @@ func (n *nativeWindow) handle(hwnd uintptr, msg uint32, wp, lp uintptr) (uintptr
 // between programs' own parts first, so on a slow PC a stream of pictures could
 // otherwise keep the mouse waiting for ever.
 func (n *nativeWindow) hearInput() {
+	const take, input = 1, 0x407 << 16
 	var m winMsg
-	for range 64 {
-		if r, _, _ := procPeekMessage.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0, 1|0x407<<16); r == 0 {
-			return
+	next := func(from, to, how uintptr) bool {
+		if r, _, _ := procPeekMessage.Call(uintptr(unsafe.Pointer(&m)), 0, from, to, how); r == 0 {
+			return false
 		}
 		procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
 		procDispatchMessage.Call(uintptr(unsafe.Pointer(&m)))
+		return true
+	}
+	for range 64 {
+		if !next(0, 0, take|input) {
+			return
+		}
+		// A key's letter comes as a message of its own, and must be heard
+		// before the key after it: that one may be Enter.
+		for next(0x0102, 0x0103, take) {
+		}
 	}
 }
 
@@ -896,66 +1010,175 @@ func writeClipboard(s string) {
 
 // ---- Size and place
 
+// edgeCursors are the arrows for each edge and corner.
+var edgeCursors = map[int]uintptr{10: 32644, 11: 32644, 12: 32645, 15: 32645, 13: 32642, 17: 32642, 14: 32643, 16: 32643}
+
+func mouse() image.Point {
+	var p [2]int32
+	procGetCursorPos.Call(uintptr(unsafe.Pointer(&p)))
+	return image.Pt(int(p[0]), int(p[1]))
+}
+
+func trackMouse(hwnd uintptr, flags uint32) {
+	track := struct {
+		size, flags uint32
+		hwnd        uintptr
+		hover       uint32
+	}{flags: flags, hwnd: hwnd}
+	track.size = uint32(unsafe.Sizeof(track))
+	procTrackMouse.Call(uintptr(unsafe.Pointer(&track)))
+}
+
+// gone notices that the mouse left without a word, as it can after a drag.
+func (n *nativeWindow) gone() {
+	u := n.u
+	if !(n.over || u.over || u.onGlass || u.edge) || n.pull != 0 || n.carried || n.buttons != 0 {
+		return
+	}
+	p := mouse()
+	if at, _, _ := procWindowFromPoint.Call(uintptr(uint32(int32(p.X))) | uintptr(uint32(int32(p.Y)))<<32); at == n.hwnd.Load() {
+		return
+	}
+	n.over, n.edgeSeen, u.over, u.onGlass, u.edge = false, false, false, false, false
+	n.router.Queue(pointer.Event{Kind: pointer.Cancel, Source: pointer.Mouse})
+	u.moved = time.Now().Add(-1800 * time.Millisecond)
+}
+
+// lit has the mark in the camera's corner show that an edge is in reach.
+func (n *nativeWindow) lit(on bool) {
+	if n.u.edge != on {
+		n.u.edge = on
+		n.u.ask()
+	}
+}
+
 // part tells Windows which edge is under the mouse. The cards' edges are the
-// widget's, not the shadow's.
+// widget's, not the shadow's. The camera's own lower edge and corners count
+// too, wherever its mark is drawn.
 func (n *nativeWindow) part(p image.Point) uintptr {
 	const client, through = 1, ^uintptr(0)
 	if n.full {
 		return client
 	}
-	m := int(margin * n.scale)
-	box := image.Rectangle{Max: n.size}.Inset(m)
 	p = p.Sub(n.at)
-	g := int(7 * n.scale)
-	if !p.In(box.Inset(-g)) {
+	dp := func(v float32) int { return int(v*n.scale + .5) }
+	box := n.u.mainRect
+	if n.u.aside && p.In(n.u.sideRect) {
+		return client
+	}
+	out, in, corner := dp(8), dp(5), dp(20)
+	if !p.In(box.Inset(-out)) {
 		return through // the shadow isn't there to be clicked
 	}
-	left, right, bottom := p.X < box.Min.X+g/2, p.X >= box.Max.X-g/2, p.Y >= box.Max.Y-g/2
-	switch {
-	case left && bottom:
-		return 16
-	case right && bottom:
-		return 17
-	case left:
-		return 10
-	case right:
-		return 11
-	case n.u.camShown && (bottom || p.Y >= n.u.camRect.Max.Y-g/3 && p.Y < n.u.camRect.Max.Y+int(cardGap*n.scale)):
-		return 15 // the camera's own lower edge counts, too
+	if n.u.aside && p.In(n.u.sideRect.Inset(-1)) {
+		return through
+	}
+	grab := func(r image.Rectangle, top bool) uintptr {
+		if !p.In(r.Inset(-out)) {
+			return 0
+		}
+		l, r2, t, b := p.X-r.Min.X, r.Max.X-1-p.X, p.Y-r.Min.Y, r.Max.Y-1-p.Y
+		left, right, up, down := l < in, r2 < in, t < in && top, b < in
+		if n.u.camShown {
+			// Near a corner, either edge means the corner.
+			switch {
+			case right && b < corner, down && r2 < corner, r2 < dp(26) && b < dp(26) && r2+b < dp(36):
+				return 17
+			case left && b < corner, down && l < corner:
+				return 16
+			case right && t < corner && top, up && r2 < corner:
+				return 14
+			case left && t < corner && top, up && l < corner:
+				return 13
+			case up:
+				return 12
+			case down:
+				return 15
+			}
+		}
+		switch {
+		case left:
+			return 10
+		case right:
+			return 11
+		}
+		return 0
+	}
+	if n.u.camShown {
+		if e := grab(n.u.camRect, true); e != 0 {
+			return e
+		}
+	}
+	if e := grab(box, !n.u.camShown); e != 0 {
+		return e
 	}
 	return client
 }
 
-// stretch follows an edge being dragged. The cards keep to the new width and
-// decide the height themselves.
+// carry keeps the window under the mouse that holds it.
+func (n *nativeWindow) carry() {
+	if at := n.carryAt.Add(mouse().Sub(n.carryFrom)); at != n.at {
+		procSetWindowPos.Call(n.hwnd.Load(), 0, uintptr(at.X), uintptr(at.Y), 0, 0, 0x1|0x4|0x10)
+	}
+}
+
+// stretch follows an edge being dragged. The picture keeps its shape, so its
+// width says it all; the cards decide their height themselves.
 func (n *nativeWindow) stretch(p image.Point) {
-	d := p.Sub(n.pullFrom[0])
-	left := n.pull == 10 || n.pull == 16
-	down := n.pull == 15 || n.pull == 16 || n.pull == 17
+	d := p.Sub(n.pullFrom)
+	x, y := float32(0), float32(0)
+	switch n.pull {
+	case 11, 14, 17:
+		x = float32(d.X)
+	case 10, 13, 16:
+		x = -float32(d.X)
+	}
+	switch n.pull {
+	case 15, 16, 17:
+		y = float32(d.Y)
+	case 12, 13, 14:
+		y = -float32(d.Y)
+	}
+	k := n.u.ratio
+	switch n.pull {
+	case 12, 15:
+		x = y * k
+	case 13, 14, 16, 17: // along the diagonal, so the corner stays under the mouse
+		x = (x*k + y) * k / (k*k + 1)
+	}
+	// It stops at the edges of the screen, unless it was beyond them already.
+	_, in := n.monitor()
+	box, most := n.pullMain.Inset(int(margin*n.scale)), maxWidth
+	if left := n.pull == 10 || n.pull == 13 || n.pull == 16; left {
+		most = min(most, int(float32(box.Max.X-in.Min.X)/n.scale))
+	} else {
+		most = min(most, int(float32(in.Max.X-box.Min.X)/n.scale))
+	}
+	if n.u.camShown {
+		high := in.Max.Y - box.Min.Y
+		if n.pull >= 12 && n.pull <= 14 {
+			high = box.Max.Y - in.Min.Y
+		}
+		most = min(most, int(float32(high-n.u.restH)*k/n.scale))
+	}
 	n.u.hub.mu.Lock()
 	t := &n.u.tile
-	wide := n.pullWide
-	if n.pull != 15 {
-		if left {
-			d.X = -d.X
-		}
-		wide += int(float32(d.X) / n.scale)
-	}
-	if down {
-		if t.Free {
-			t.Height = max(130, int(float32(n.pullHigh+d.Y)/n.scale))
-		} else if n.pull == 15 {
-			wide += int(float32(d.Y) * n.u.ratio / n.scale)
-		}
-	}
-	was := t.Width
-	t.Width = max(t.least(), min(maxWidth, wide))
-	if left {
-		right := n.at.X + int(float32(was+2*margin)*n.scale+.5)
-		n.at.X = right - int(float32(t.Width+2*margin)*n.scale+.5)
-	}
+	t.Width = max(t.least(), min(max(most, n.pullWide), n.pullWide+int(x/n.scale)))
 	n.u.hub.mu.Unlock()
 	n.draw()
+}
+
+// sized remembers how wide the widget became, which is less than was asked
+// for when the screen isn't tall enough.
+func (n *nativeWindow) sized() {
+	w := int(float32(n.u.mainRect.Dx())/n.scale + .5)
+	n.u.hub.mu.Lock()
+	if w < n.u.tile.Width && n.u.camShown {
+		n.u.tile.Width = max(n.u.tile.least(), w)
+	}
+	n.u.hub.mu.Unlock()
+	n.settled()
+	n.u.ask()
 }
 
 // settled remembers where the window ended up, and how wide.
@@ -966,7 +1189,8 @@ func (n *nativeWindow) settled() {
 	var r rect
 	procGetWindowRect.Call(n.hwnd.Load(), uintptr(unsafe.Pointer(&r)))
 	n.at = image.Pt(int(r.left), int(r.top))
-	n.restX, n.restY = n.at.X, n.at.Y
-	at := []int{n.at.X, n.at.Y}
+	n.restX, n.restY = n.main().X, n.main().Y
+	at := []int{n.restX, n.restY}
 	n.u.configure(func(t *tile) { t.Place = at })
+	n.u.ask()
 }

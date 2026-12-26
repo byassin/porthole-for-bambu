@@ -5,8 +5,9 @@ import (
 	"math"
 )
 
-// emblem is the app's icon, drawn rather than stored: a camera's lens in milky
-// glass, and the glowing layers of a print seen through it.
+// emblem is the app's icon, drawn rather than stored: a porthole's ring in
+// milky glass, and through it a printer at work. Small sizes are fitted to the
+// pixels they'll be seen in, so the printer stays sharp in a taskbar.
 func emblem(n int) *image.RGBA {
 	N := n * max(2, min(8, 1024/n))
 	s := float64(N)
@@ -19,11 +20,9 @@ func emblem(n int) *image.RGBA {
 				t := max(0, min(2.999, (fx*.42+fy)/1.42*3+.22*math.Sin(fx*3.4+.5)))
 				i := int(t)
 				f := t - float64(i)
-				light := math.Exp(-((fx-.2)*(fx-.2) + (fy-.05)*(fy-.05)) / .16)
 				o := bg.Pix[y*bg.Stride+x*4:]
 				for k := 0; k < 3; k++ {
-					c := stops[i][k] + (stops[i+1][k]-stops[i][k])*f
-					o[k] = byte(c + (255-c)*.30*light)
+					o[k] = byte(stops[i][k] + (stops[i+1][k]-stops[i][k])*f)
 				}
 				o[3] = 255
 			}
@@ -32,58 +31,93 @@ func emblem(n int) *image.RGBA {
 	back := place(bg, bg.Rect)
 	f := float32(N)
 	out := image.NewRGBA(bg.Rect)
-	m := glass{bevel: f * .045, bend: f * .09, shine: .75, clear: 1}
+	m := glass{bevel: f * .035, bend: f * .07, shine: .45, clear: 1}
 	m.render(out, image.Point{}, &drops{list: []blob{{f / 2, f / 2, f * .475, f * .475, f * .25}}}, &back, &back, nil)
 
-	lay := func(shape *drops, g glass, clip *blob) {
+	lay := func(shape blob, g glass) {
 		top := image.NewRGBA(bg.Rect)
-		g.render(top, image.Point{}, shape, &back, &back, nil)
-		for y := 0; y < N; y++ {
-			for x := 0; x < N; x++ {
-				i := y*out.Stride + x*4
-				a := float32(top.Pix[i+3])
-				if out.Pix[i+3] == 0 || a == 0 {
-					continue
-				}
-				in := float32(1)
-				if clip != nil {
-					in = max(0, min(1, .5-clip.dist(float32(x)+.5, float32(y)+.5)))
-				}
-				for k := 0; k < 3; k++ {
-					under := float32(out.Pix[i+k])
-					over := float32(top.Pix[i+k]) + under*(255-a)/255
-					out.Pix[i+k] = byte(under + (over-under)*in)
+		g.render(top, image.Point{}, &drops{list: []blob{shape}}, &back, &back, nil)
+		for i := 0; i < len(out.Pix); i += 4 {
+			if a := int(top.Pix[i+3]); a > 0 && out.Pix[i+3] > 0 {
+				for k := i; k < i+3; k++ {
+					out.Pix[k] = byte(min(255, int(top.Pix[k])+int(out.Pix[k])*(255-a)/255))
 				}
 			}
 		}
 	}
-	tiny := n < 40
-	R, r := f*.325, f*.232
-	if tiny {
-		R, r = f*.375, f*.275
+	// The smaller the icon, the more of it the porthole takes.
+	R, r := f*.355, f*.272
+	switch {
+	case n <= 24:
+		R, r = f*.435, f*.36
+	case n <= 48:
+		R, r = f*.41, f*.33
 	}
 	c := f / 2
 	disc := func(r float32) blob { return blob{c, c, r, r, r} }
-	lay(&drops{list: []blob{disc(R)}}, glass{bevel: (R - r) * .9, bend: f * .14, shine: 1, clear: .5, shade: .5, spread: f * .12, drop: f * .035,
-		top: rgba{0xFF, 0xFF, 0xFF, 0xF6}, low: rgba{0xD2, 0xE4, 0xFF, 0xD0}}, nil)
-	eye := disc(r)
-	lay(&drops{list: []blob{eye}}, glass{bevel: r * .34, bend: f * .10, shine: .55, clear: .30,
-		top: rgba{0x05, 0x0A, 0x2A, 0xF4}, low: rgba{0x0C, 0x1A, 0x5A, 0xE6}}, nil)
-	count := 4
-	if tiny {
-		count = 3
+	lay(disc(R), glass{bevel: (R - r) * .9, bend: f * .1, shine: .6, clear: .4, shade: .4, spread: f * .09, drop: f * .025,
+		top: rgba{0xFF, 0xFF, 0xFF, 0xFA}, low: rgba{0xD6, 0xE6, 0xFF, 0xE6}})
+	lay(disc(r), glass{bevel: r * .2, bend: f * .05, shine: .2, clear: .15,
+		top: rgba{0x07, 0x0C, 0x2C, 0xFA}, low: rgba{0x10, 0x1C, 0x5C, 0xF4}})
+
+	// The printer, in icon pixels from the middle.
+	px := f / float32(n)
+	snap := func(v float32) float32 {
+		if n > 64 {
+			return v
+		}
+		return float32(math.Round(float64(v/px))) * px
 	}
-	pitch := r * 1.18 / float32(count)
-	h := pitch * .36
-	var bars []blob
-	for i, w := range []float32{.50, .64, .58, .40}[:count] {
-		bars = append(bars, blob{c, c + r*.76 - pitch*(float32(i)+.5) + pitch*.22, r * w, h, h})
+	line := max(px, snap(r*.17))
+	half := max(4*px, snap(r*.66))
+	if half*1.41-line*.6 > r*.97 {
+		half -= px
 	}
-	lay(&drops{list: bars}, glass{bevel: h * .9, bend: 0, shine: .7, clear: 0, top: rgba{0x7A, 0xFF, 0xDA, 0xFF}, low: rgba{0x16, 0xC8, 0xE8, 0xFF}}, &eye)
-	if !tiny { // the glint every lens has
-		g := []blob{{c - r*.40, c - r*.60, r * .115, r * .115, r * .115}}
-		lay(&drops{list: g}, glass{bevel: 1, top: rgba{0xFF, 0xFF, 0xFF, 0xFF}, low: rgba{0xE8, 0xF4, 0xFF, 0xFF}}, &eye)
+	draw := func(x0, y0, x1, y1, rad float32, top, low rgba) {
+		b := blob{c + (x0+x1)/2, c + (y0+y1)/2, (x1 - x0) / 2, (y1 - y0) / 2, min(rad, (x1-x0)/2, (y1-y0)/2)}
+		for y := max(0, int(c+y0)-1); y < min(N, int(c+y1)+2); y++ {
+			t := max(0, min(1, (float32(y)-c-y0)/(y1-y0)))
+			col := mix(top, low, t)
+			for x := max(0, int(c+x0)-1); x < min(N, int(c+x1)+2); x++ {
+				a := max(0, min(1, .5-b.dist(float32(x)+.5, float32(y)+.5)))
+				o := out.Pix[y*out.Stride+x*4:]
+				for k, v := range [3]uint8{col.R, col.G, col.B} {
+					o[k] = byte(float32(o[k]) + (float32(v)-float32(o[k]))*a)
+				}
+			}
+		}
 	}
+	pale, soft := rgba{0xFF, 0xFF, 0xFF, 0xFF}, rgba{0xD8, 0xE6, 0xFF, 0xFF}
+	mint, deep := rgba{0x7C, 0xFF, 0xDC, 0xFF}, rgba{0x22, 0xDC, 0xC8, 0xFF}
+	// the frame: a top, two sides, and a wider foot
+	round := line * .5
+	draw(-half, -half, half, -half+line, round, pale, pale)
+	draw(-half, -half, -half+line, half, round, pale, soft)
+	draw(half-line, -half, half, half, round, pale, soft)
+	draw(-half, half-line, half, half, round, soft, soft)
+	// the head that hangs from its top, and the nozzle under it
+	in := half - line
+	head := max(px, snap(in*.44))
+	low := -in + max(px, snap(in*.36))
+	draw(-head, -in-line*.5, head, low, line*.2, pale, pale)
+	tip := low
+	if n >= 24 {
+		tip = low + max(px, snap(in*.30))
+		for y := low - 1; y < tip; y++ { // it narrows to where the plastic comes out
+			w := head * (1 - .72*max(0, y-low)/(tip-low))
+			if n <= 36 {
+				w = max(px, snap(head*.4))
+			}
+			draw(-w, y-1.5, w, y+1.5, 0, pale, pale)
+		}
+	}
+	// what it's printing
+	wide := max(2*px, snap(in*.66))
+	high := max(px, snap(in*.72))
+	if in-high < tip+px*.9 {
+		high = in - tip - px
+	}
+	draw(-wide, in-high, wide, in+line*.3, line*.35, mint, deep)
 	return shrinkAlpha(out, n)
 }
 

@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"unsafe"
 
@@ -38,10 +39,6 @@ var (
 	procRegisterMessage    = user32.NewProc("RegisterWindowMessageW")
 	procRegisterHotKey     = user32.NewProc("RegisterHotKey")
 	procLoadImage          = user32.NewProc("LoadImageW")
-	procCreatePopupMenu    = user32.NewProc("CreatePopupMenu")
-	procAppendMenu         = user32.NewProc("AppendMenuW")
-	procTrackPopupMenu     = user32.NewProc("TrackPopupMenu")
-	procDestroyMenu        = user32.NewProc("DestroyMenu")
 	procGetCursorPos       = user32.NewProc("GetCursorPos")
 	procGetForeground      = user32.NewProc("GetForegroundWindow")
 	procAllowSetForeground = user32.NewProc("AllowSetForegroundWindow")
@@ -264,47 +261,39 @@ func (t *tray) notify(a alert) {
 func (t *tray) stop() { t.put(2) }
 
 func (t *tray) menu(hwnd uintptr) {
+	if openMenu != nil { // asked for somewhere else: this one goes first
+		openMenu.leave()
+		procPostMessage.Call(hwnd, wmMenu, 0, 0)
+		return
+	}
 	alerts, keep := t.hooks.options()
-	m, _, _ := procCreatePopupMenu.Call()
-	defer procDestroyMenu.Call(m)
-	add := func(id uintptr, s string, flags uintptr) {
-		p, _ := windows.UTF16PtrFromString(s)
-		procAppendMenu.Call(m, flags, id, uintptr(unsafe.Pointer(p)))
-	}
-	tick := func(on bool) uintptr {
-		if on {
-			return 8
-		}
-		return 0
-	}
 	t.mu.Lock()
 	tip := t.tipText
 	t.mu.Unlock()
+	var list []menuItem
 	if tip != "" {
-		add(0, tip, 1)
-		procAppendMenu.Call(m, 0x800, 0, 0)
+		list = append(list, menuItem{text: strings.ReplaceAll(tip, "\n", ", ")}, menuItem{line: true})
 	}
-	add(menuOpen, "Open Porthole\tCtrl+Alt+P", 0)
-	add(menuAdd, "Add a widget…", 0)
-	add(menuAlerts, "Print alerts", tick(alerts))
-	add(menuKeep, "Camera on while printing", tick(keep))
-	procAppendMenu.Call(m, 0x800, 0, 0)
-	add(menuQuit, "Quit", 0)
-	var pt [2]int32
-	procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
-	procSetForeground.Call(hwnd) // so the menu closes when you click elsewhere
-	id, _, _ := procTrackPopupMenu.Call(m, 0x100|0x80|0x2, uintptr(pt[0]), uintptr(pt[1]), 0, hwnd, 0)
-	procPostMessage.Call(hwnd, 0, 0, 0)
-	switch id {
-	case menuOpen:
-		t.hooks.open()
-	case menuAdd:
-		t.hooks.add()
-	case menuAlerts, menuKeep:
-		t.hooks.flip(int(id))
-	case menuQuit:
-		go t.hooks.quit()
-	}
+	list = append(list,
+		menuItem{id: menuOpen, text: "Open Porthole", keys: "Ctrl+Alt+P"},
+		menuItem{id: menuAdd, text: "Add a widget"},
+		menuItem{line: true},
+		menuItem{id: menuAlerts, text: "Print alerts", tick: alerts},
+		menuItem{id: menuKeep, text: "Camera on while printing", tick: keep},
+		menuItem{line: true},
+		menuItem{id: menuQuit, text: "Quit"})
+	(&popMenu{items: list}).run(mouse(), func(id int) {
+		switch id {
+		case menuOpen:
+			t.hooks.open()
+		case menuAdd:
+			t.hooks.add()
+		case menuAlerts, menuKeep:
+			t.hooks.flip(id)
+		case menuQuit:
+			go t.hooks.quit()
+		}
+	})
 }
 
 // callOther brings a Porthole that is already running to the front.

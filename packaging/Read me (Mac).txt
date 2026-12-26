@@ -4,7 +4,7 @@ A small live window into your Bambu Lab X2D. For macOS 12 and later.
 START
 1. On the printer: Settings, General, turn on LAN Only Liveview.
    Leave LAN Only Mode off, so cloud printing and Bambu Handy keep working.
-2. Drag Bambu Porthole to Applications and open it. It isn't signed with an
+2. Drag Porthole for Bambu to Applications and open it. It isn't signed with an
    Apple developer account, so macOS stops it the first time: open System
    Settings, Privacy & Security, scroll down and press Open Anyway.
 3. If macOS asks, let it find devices on your local network. That's the printer.
@@ -30,4 +30,4 @@ update macOS may ask once more to use that key.
 
 REMOVE
 Quit it, then delete the app, the folder "Porthole" in Library/Application
-Support and "Bambu Porthole" in Keychain Access.
+Support and "Porthole for Bambu" in Keychain Access.

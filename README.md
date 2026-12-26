@@ -1,4 +1,4 @@
-# Bambu Porthole
+# Porthole for Bambu
 
 Your Bambu Lab X2D as liquid glass widgets on your desktop, for Windows, with a
 Mac version to follow. They show the printer's camera without opening Bambu
@@ -11,7 +11,8 @@ Studio, and tell you how the print is going.
 ## What it does
 
 - Floats on the desktop as separate cards: the live camera, the print, temperatures and AMS spools
-- Comes in small, medium and large, with or without the camera, as many widgets and printers as you like
+- Comes in small (camera only), medium (camera and print) and large (everything), as many widgets and printers as you like
+- Resizes from any edge or corner, and a click on the picture hides its buttons
 - Shows the camera at full speed, with zoom up to 8× and full screen
 - Says whether the picture is live, frozen (and how old it is) or gone, and reconnects by itself
 - Alerts you when a print finishes, fails or pauses, or the printer reports a problem
@@ -55,8 +56,8 @@ Only the X2D has been tried. Other Bambu Lab printers that serve RTSPS on port
 You need Go 1.26 or later.
 
 ```sh
-packaging/windows.sh   # Bambu Porthole.exe, from any system
-packaging/mac.sh       # Bambu Porthole.app, on a Mac with Xcode's command line tools
+packaging/windows.sh   # Porthole for Bambu.exe, from any system
+packaging/mac.sh       # Porthole for Bambu.app, on a Mac with Xcode's command line tools
 ```
 
 There is a pretend printer to try things on, with no printer needed:

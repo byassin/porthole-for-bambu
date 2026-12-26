@@ -23,7 +23,7 @@ jobs:
           out/printer.exe -h264 pretend-printer/scene.h264 -ip 127.0.0.1 -ctl out/ctl > out/printer.log 2>&1 &
           sleep 3
           PORTHOLE_HOST=127.0.0.1 PORTHOLE_CODE=a1b2c3d4 PORTHOLE_PNG=out/frame.png go test -run 'TestWatch|TestSeed' -v . | tee out/test.log
-          "out/Bambu Porthole/Bambu Porthole.exe" &
+          "out/Porthole for Bambu/Porthole for Bambu.exe" &
           sleep 12
           powershell -File packaging/shot.ps1 out/1.png
           echo '{"gcode_state":"FINISH","mc_percent":100,"mc_remaining_time":0}' > out/ctl

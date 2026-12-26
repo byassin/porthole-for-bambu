@@ -35,7 +35,6 @@ type settings struct {
 	// From version 2, read once.
 	OldPlace []int `json:"window,omitempty"`
 	OldOnTop bool  `json:"on_top,omitempty"`
-	OldFill  bool  `json:"fill_window,omitempty"`
 
 	printers []target // the main one first
 }
@@ -48,9 +47,7 @@ type tile struct {
 	OnTop   bool   `json:"on_top,omitempty"`
 	Place   []int  `json:"place,omitempty"` // left and top on the screen, in its pixels
 	Width   int    `json:"width,omitempty"` // in the units of a normal screen
-	Free    bool   `json:"free_shape,omitempty"`
-	Height  int    `json:"camera_height,omitempty"`
-	Fill    bool   `json:"fill,omitempty"`
+	Quiet   bool   `json:"hide_buttons,omitempty"`
 }
 
 const (
@@ -64,7 +61,7 @@ func (t tile) least() int {
 	if t.Blind {
 		return 230
 	}
-	return 300
+	return 240
 }
 
 func (t tile) usual() int {
@@ -170,7 +167,7 @@ func loadSettings() (s settings) {
 		}
 	}
 	if len(s.Widgets) == 0 {
-		w := tile{Size: large, OnTop: s.OldOnTop, Fill: s.OldFill}
+		w := tile{Size: large, OnTop: s.OldOnTop}
 		if len(s.OldPlace) == 4 {
 			w.Place = s.OldPlace[:2]
 		}
@@ -187,7 +184,7 @@ func loadSettings() (s settings) {
 		}
 		w.Width = max(w.least(), min(maxWidth, w.Width))
 	}
-	s.OldPlace, s.OldOnTop, s.OldFill = nil, false, false
+	s.OldPlace, s.OldOnTop = nil, false
 	return s
 }
 
