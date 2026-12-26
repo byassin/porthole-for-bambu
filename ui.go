@@ -49,6 +49,15 @@ type room struct {
 	hold                      bool // the widget is being moved or sized: change nothing now
 }
 
+type spot int
+
+const (
+	spotBelow spot = iota
+	spotAbove
+	spotRight
+	spotLeft
+)
+
 type side int
 
 const (
@@ -126,10 +135,21 @@ type ui struct {
 	aside     bool            // it is there now
 	tight     bool            // the screen is too low for all its words
 	drawAside bool            // its cards are being drawn
-	restH     int             // what the cards under the camera take
 	mainRect  image.Rectangle // the widget's own cards, in the window
 	sideRect  image.Rectangle // and the sheet beside them
-	shift     image.Point     // how far the sheet pushed them from the window's corner
+	anchor    image.Rectangle // the part that stays where the person put it: the camera
+	boxes     []image.Rectangle
+
+	// Where the camera's cards are: chosen once for the largest view, so that
+	// going from one view to another moves nothing.
+	spot   spot
+	placed bool
+	lift   int      // how far cards beside the camera start above it
+	column int      // and how wide they are
+	extra  struct { // what they take at each side of it
+		left, right, above, below int
+	}
+	shift image.Point // where the anchor starts, seen from the window's corner
 
 	open      sheet
 	wantAdd   atomic.Bool
@@ -148,7 +168,7 @@ type ui struct {
 
 	code, addr                                                      widget.Editor
 	watchBtn, cancelBtn, manualBtn, otherBtn                        widget.Clickable
-	topKey, infoKey, fullKey, popKey                                widget.Clickable
+	topKey, infoKey, fullKey                                        widget.Clickable
 	inKey, outKey, gearKey, resetKey, minKey, closeKey              widget.Clickable
 	alertsRow, keepRow, topRow, changeRow, addRow, quitRow, doneBtn widget.Clickable
 	removeRow, retryBtn, helpChangeBtn                              widget.Clickable
@@ -232,6 +252,7 @@ type sight struct {
 	list     []choice
 	scanned  bool
 	alone    bool // the only widget
+	tiles    []tile
 }
 
 type choice struct {
@@ -252,6 +273,9 @@ func (u *ui) sight() sight {
 	defer h.mu.Unlock()
 	s.tile, s.set, s.scanned, s.alone = u.tile, h.set, h.scanned, len(h.uis) < 2
 	s.set.printers = append([]target(nil), h.set.printers...)
+	for _, o := range h.uis {
+		s.tiles = append(s.tiles, o.tile)
+	}
 	s.choosing = u.open == sheetSetup && len(s.set.printers) > 0
 	s.setup = u.open == sheetSetup || e == nil || s.phase == phaseCode && u.open == sheetNone
 	if s.setup {
@@ -278,7 +302,7 @@ func (u *ui) sight() sight {
 }
 
 func (u *ui) keys() []*widget.Clickable {
-	return []*widget.Clickable{&u.topKey, &u.infoKey, &u.fullKey, &u.popKey, &u.inKey, &u.outKey, &u.gearKey, &u.resetKey, &u.minKey, &u.closeKey}
+	return []*widget.Clickable{&u.topKey, &u.infoKey, &u.fullKey, &u.inKey, &u.outKey, &u.gearKey, &u.resetKey, &u.minKey, &u.closeKey}
 }
 
 // ---- A frame
@@ -314,75 +338,171 @@ func (u *ui) frame(gtx layout.Context) image.Point {
 	if u.full && u.camShown {
 		u.aside, u.shift, u.sideRect = false, image.Point{}, image.Rectangle{}
 		u.camRect = image.Rectangle{Max: win}
-		u.mainRect = u.camRect
+		u.mainRect, u.anchor = u.camRect, u.camRect
 		u.camera(gtx, v)
 		if u.fullCards || u.open != sheetNone || v.setup || u.needHelp(v) {
 			w := min(gtx.Dp(360), win.X-2*out)
-			u.stack(gtx, v, image.Rect(win.X-w-out, out, win.X-out, win.Y-out))
+			u.cards(gtx, image.Rect(win.X-w-out, out, win.X-out, win.Y-out), u.layers(gtx, v), false)
 		}
 		return win
 	}
-	name, one, tall := u.placeSheet(gtx, v, win.X-2*out)
-	inner := image.Rect(out, out, win.X-out, win.Y-out).Add(u.shift)
-	y := inner.Min.Y
+	u.boxes = u.boxes[:0]
+	// Everything finds its place around the camera's top left corner, and moves
+	// into the window together.
+	cam := image.Pt(win.X-2*out, 0)
+	var keep image.Rectangle // the camera and the largest view's cards
 	if u.camShown {
-		// The cards below are measured first, so a tall pile leaves room for
-		// itself, and the camera keeps the picture's shape whatever is left.
-		var rest, h int
-		full := inner
-		for try := range 5 {
-			rest = u.measure(gtx, func(gtx layout.Context) int {
-				return u.stack(gtx, v, image.Rect(inner.Min.X, 0, inner.Max.X, 1<<20))
-			})
-			if rest > 0 {
-				rest += gtx.Dp(cardGap)
-			}
-			h = int(float32(inner.Dx())/u.ratio + .5)
-			if h <= inner.Dy()-rest || try == 4 {
-				break
-			}
-			if try == 3 { // no width will do: soft bars at the picture's sides, then
-				inner = full
-				continue
-			}
-			inner.Max.X = inner.Min.X + max(gtx.Dp(unit.Dp(tile{}.least())), int(float32(inner.Dy()-rest)*u.ratio))
-		}
-		u.restH = rest
-		h = max(gtx.Dp(120), min(h, inner.Dy()-rest))
-		u.camRect = image.Rect(inner.Min.X, y, inner.Max.X, y+h)
-		y = u.camRect.Max.Y + gtx.Dp(cardGap)
+		high := win.Y - 2*out
+		cam = u.fit(cam.X, high)
+		keep = u.choose(gtx, cam, high, u.views(gtx, v, large))
 	} else {
+		keep.Max.X = cam.X
 		u.camSoft, u.camMid = u.deskSoft, u.deskSharp
 		u.shown = nil
 		u.over, u.onGlass = false, false
 	}
-	u.slabShadow(gtx)
-	h := u.stack(gtx, v, image.Rect(inner.Min.X, y, inner.Max.X, 1<<20))
-	if u.camShown {
-		u.camera(gtx, v)
-		if h == 0 {
-			y -= gtx.Dp(cardGap)
+	sheet, beside := u.placeSheet(gtx, v, keep, cam.X)
+	list := u.layers(gtx, v)
+	if u.camShown && len(list) == 1 && !list[0].view { // help, say, may need more room than the views do
+		if r := u.around(gtx, u.spot, cam, list); r.Dy() > keep.Dy() {
+			u.choose(gtx, cam, win.Y-2*out, list)
 		}
 	}
-	u.mainRect = image.Rect(inner.Min.X, inner.Min.Y, inner.Max.X, y+h)
-	all := u.mainRect
+	if u.camShown && u.spot == spotBelow {
+		cam = u.squeeze(gtx, cam, win.Y-2*out, list)
+	}
+	pile := u.around(gtx, u.spot, cam, list)
+	main := image.Rectangle{Max: cam}.Union(pile)
+	all := main.Union(beside)
+	to := image.Pt(out, out).Sub(all.Min)
+	u.shift = image.Point{}.Sub(all.Min)
+	u.extra.left, u.extra.above, u.extra.right, u.extra.below = -main.Min.X, -main.Min.Y, main.Max.X-cam.X, main.Max.Y-cam.Y
+	if u.spot == spotLeft || u.spot == spotRight {
+		u.extra.above, u.extra.below = 0, 0 // those can slide
+	}
+	u.mainRect = main.Add(to)
+	u.anchor = u.mainRect
+	if u.camShown {
+		u.camRect = image.Rectangle{Min: to, Max: to.Add(cam)}
+		u.anchor = u.camRect
+		u.slabShadow(gtx)
+	}
+	u.cards(gtx, pile.Add(to), list, u.camShown && u.spot == spotAbove)
+	if u.camShown {
+		u.camera(gtx, v)
+	}
 	if u.aside {
-		x := u.mainRect.Max.X + gtx.Dp(cardGap)
-		if u.side == sideLeft {
-			x = out
-		}
-		u.sideRect = image.Rect(x, out, x+gtx.Dp(sheetWidth), out+tall)
+		u.sideRect = beside.Add(to)
 		u.drawAside = true
-		u.cards(gtx, u.sideRect, []layout.Widget{one}, []string{name})
+		u.cards(gtx, u.sideRect, []layer{sheet}, false)
 		u.drawAside = false
-		all = all.Union(u.sideRect)
 	}
 	for id, e := range u.eases { // cards that left will come in again
 		if s, ok := id.(string); ok && len(s) > 5 && s[:5] == "card " && e.used != u.tick {
 			delete(u.eases, id)
 		}
 	}
-	return all.Max.Add(image.Pt(out, out))
+	return all.Size().Add(image.Pt(2*out, 2*out))
+}
+
+// fit is the size of a camera as wide as asked, whole on a screen high pixels tall.
+func (u *ui) fit(wide, high int) image.Point {
+	h := int(float32(wide)/u.ratio + .5)
+	if h > high {
+		return image.Pt(int(float32(high)*u.ratio), high)
+	}
+	return image.Pt(wide, h)
+}
+
+// around is where the cards go at one spot, seen from the camera's corner.
+func (u *ui) around(gtx layout.Context, at spot, cam image.Point, list []layer) image.Rectangle {
+	if len(list) == 0 {
+		return image.Rectangle{}
+	}
+	w := cam.X
+	gap := gtx.Dp(cardGap)
+	if at == spotRight || at == spotLeft {
+		free := u.room.right
+		if at == spotLeft {
+			free = u.room.left
+		}
+		if u.room.hold && u.column > 0 {
+			w = u.column
+		} else {
+			w = max(gtx.Dp(290), min(gtx.Dp(400), w, free-gap)) // narrower, if that spares the camera a move
+		}
+	}
+	h := u.measure(gtx, func(gtx layout.Context) int { return u.cards(gtx, image.Rect(0, 0, w, 1<<20), list, false) })
+	r := image.Rect(0, 0, w, h)
+	switch {
+	case !u.camShown:
+		return r
+	case at == spotAbove:
+		return r.Sub(image.Pt(0, gap+h))
+	case at == spotRight:
+		return r.Add(image.Pt(cam.X+gap, -u.lift))
+	case at == spotLeft:
+		return r.Sub(image.Pt(w+gap, u.lift))
+	}
+	return r.Add(image.Pt(0, cam.Y+gap))
+}
+
+// choose finds the spot where the cards fit without the camera having to
+// move, and returns the room they and the camera take.
+func (u *ui) choose(gtx layout.Context, cam image.Point, high int, list []layer) image.Rectangle {
+	take := func(at spot) image.Rectangle { return image.Rectangle{Max: cam}.Union(u.around(gtx, at, cam, list)) }
+	free := u.room
+	if free.hold && u.placed {
+		// as it was
+	} else if u.placed, u.lift = true, 0; free.across == 0 { // not known
+		u.spot = spotBelow
+	} else {
+		below, right, left := take(spotBelow), take(spotRight), take(spotLeft)
+		sides := func(r image.Rectangle) bool { return r.Dy() <= free.above+free.below }
+		switch {
+		case below.Max.Y <= free.below:
+			u.spot = spotBelow
+		case below.Max.Y-cam.Y <= free.above:
+			u.spot = spotAbove
+		case sides(right) && right.Max.X-cam.X <= free.right:
+			u.spot = spotRight
+		case sides(left) && -left.Min.X <= free.left:
+			u.spot = spotLeft
+		case below.Max.Y <= high: // from here on, the camera has to give way
+			u.spot = spotBelow
+		case min(right.Dx(), left.Dx()) <= free.across:
+			u.spot = spotRight
+			if free.left > free.right {
+				u.spot = spotLeft
+			}
+		default:
+			u.spot = spotBelow
+		}
+		if u.spot == spotRight || u.spot == spotLeft {
+			r := u.around(gtx, u.spot, cam, list)
+			u.lift, u.column = max(0, min(r.Dy()-free.below, free.above)), r.Dx()
+		}
+	}
+	return take(u.spot)
+}
+
+// squeeze takes from the camera what a pile too tall for the screen needs.
+func (u *ui) squeeze(gtx layout.Context, cam image.Point, high int, list []layer) image.Point {
+	over := func(cam image.Point) int { return max(cam.Y, u.around(gtx, spotBelow, cam, list).Max.Y) - high }
+	full := cam
+	for range 3 {
+		if over(cam) <= 0 {
+			return cam
+		}
+		cam = u.fit(cam.X, max(gtx.Dp(120), cam.Y-over(cam)))
+		if least := gtx.Dp(unit.Dp(tile{}.least())); cam.X < least {
+			cam = u.fit(least, high)
+		}
+	}
+	if over(cam) > 0 { // no size will do: soft bars at the picture's sides, then
+		cam = image.Pt(full.X, max(gtx.Dp(120), full.Y-over(full)))
+	}
+	return cam
 }
 
 // measure says how tall something will be, without drawing it.
@@ -394,25 +514,27 @@ func (u *ui) measure(gtx layout.Context, f func(layout.Context) int) int {
 	return f(gtx)
 }
 
-// placeSheet decides where an open sheet goes: beside a widget that is wide
-// pixels across, on the side with room, and high enough to be seen whole.
-func (u *ui) placeSheet(gtx layout.Context, v sight, wide int) (string, layout.Widget, int) {
+// placeSheet decides where an open sheet goes: beside what the widget takes
+// in its largest view, on the side with room, and high enough to be seen whole.
+func (u *ui) placeSheet(gtx layout.Context, v sight, keep image.Rectangle, wide int) (layer, image.Rectangle) {
 	was := u.aside
-	u.aside, u.shift, u.sideRect = false, image.Point{}, image.Rectangle{}
+	u.aside, u.sideRect = false, image.Rectangle{}
 	name, one := u.sheet(v)
 	if one == nil || u.eng.Load() == nil {
-		return "", nil, 0
+		return layer{}, image.Rectangle{}
 	}
-	need := gtx.Dp(sheetWidth) + gtx.Dp(cardGap)
+	gap := gtx.Dp(cardGap)
+	need := gtx.Dp(sheetWidth) + gap
+	left, right := u.room.left+keep.Min.X, u.room.right-(keep.Max.X-wide)
 	if !was || !u.room.hold {
 		switch {
-		case need <= u.room.right && !(was && u.side == sideLeft && need <= u.room.left):
+		case need <= right && !(was && u.side == sideLeft && need <= left):
 			u.side = sideRight
-		case need <= u.room.left:
+		case need <= left:
 			u.side = sideLeft
-		case need+wide > u.room.across:
+		case need+keep.Dx() > u.room.across:
 			u.side = sideNone
-		case u.room.left > u.room.right:
+		case left > right:
 			u.side = sideLeft
 		default:
 			u.side = sideRight
@@ -420,22 +542,23 @@ func (u *ui) placeSheet(gtx layout.Context, v sight, wide int) (string, layout.W
 	}
 	u.tight = u.side == sideNone
 	if u.tight {
-		return "", nil, 0
+		return layer{}, image.Rectangle{}
 	}
 	u.aside = true
+	it := layer{name: name, w: one, goal: 1}
 	size := func(gtx layout.Context) int {
-		return u.cards(gtx, image.Rect(0, 0, gtx.Dp(sheetWidth), 1<<20), []layout.Widget{one}, []string{name})
+		return u.cards(gtx, image.Rect(0, 0, gtx.Dp(sheetWidth), 1<<20), []layer{it}, false)
 	}
 	tall := u.measure(gtx, size)
 	if tall > u.room.above+u.room.below {
 		u.tight = true
 		tall = u.measure(gtx, size)
 	}
+	at := image.Pt(keep.Max.X+gap, -max(0, min(tall-u.room.below, u.room.above)))
 	if u.side == sideLeft {
-		u.shift.X = need
+		at.X = keep.Min.X - need
 	}
-	u.shift.Y = max(0, min(tall-u.room.below, u.room.above))
-	return name, one, tall
+	return it, image.Rectangle{Min: at, Max: at.Add(image.Pt(gtx.Dp(sheetWidth), tall))}
 }
 
 // sheet is the card that's open, if it can stand beside the widget.
@@ -455,8 +578,18 @@ func (u *ui) needHelp(v sight) bool {
 	return u.camShown && u.open == sheetNone && !v.setup && u.helpCard(v) != nil
 }
 
-// stack draws the cards that belong in r, from its top, and says how tall they are.
-func (u *ui) stack(gtx layout.Context, v sight, r image.Rectangle) int {
+// layer is a card on its way in, there, or on its way out.
+type layer struct {
+	name string
+	w    layout.Widget
+	goal float32 // 1 to be there, 0 to leave
+	view bool    // one of the views' own, not a sheet or help
+}
+
+const leaving = 200 * time.Millisecond
+
+// layers are the cards to draw now, the one nearest the camera first.
+func (u *ui) layers(gtx layout.Context, v sight) []layer {
 	var one layout.Widget
 	name := ""
 	switch {
@@ -468,88 +601,101 @@ func (u *ui) stack(gtx layout.Context, v sight, r image.Rectangle) int {
 		one, name = u.helpCard(v), "help"
 	}
 	if one != nil {
-		return u.cards(gtx, r, []layout.Widget{one}, []string{name})
+		return []layer{{name: name, w: one, goal: 1}}
 	}
 	size := v.tile.Size
 	if u.full {
 		size = large
 	}
-	if v.tile.Blind && size == small && !u.full {
-		return u.cards(gtx, r, []layout.Widget{u.glanceCard(v)}, []string{"glance"})
+	list := u.views(gtx, v, size)
+	if v.tile.Blind && size == small || u.full {
+		return list
 	}
-	var list []layout.Widget
-	var names []string
-	if size >= middle {
-		list, names = append(list, u.printCard(v)), append(names, "print")
+	for _, l := range u.views(gtx, v, large)[len(list):] { // the rest fade where they are
+		if e := u.eases["card "+l.name]; e != nil && !u.still && (e.goal == 1 || gtx.Now.Sub(e.at) < leaving) {
+			l.goal = 0
+			list = append(list, l)
+		}
 	}
-	if size == large && v.job.fresh(gtx.Now) && (len(v.job.nozzles) > 0 || len(v.job.ams) > 0) {
-		list, names = append(list, u.heatCard(v)), append(names, "heat")
-	}
-	return u.cards(gtx, r, list, names)
+	return list
 }
 
-// cards lays cards out one under the other, or side by side in a wide widget.
-func (u *ui) cards(gtx layout.Context, r image.Rectangle, list []layout.Widget, names []string) int {
+// views are the cards that belong to a size.
+func (u *ui) views(gtx layout.Context, v sight, size int) (list []layer) {
+	if v.tile.Blind && size == small {
+		return []layer{{name: "glance", w: u.glanceCard(v), goal: 1, view: true}}
+	}
+	if size >= middle {
+		list = append(list, layer{"print", u.printCard(v), 1, true})
+	}
+	if size == large && v.job.fresh(gtx.Now) && (len(v.job.nozzles) > 0 || len(v.job.ams) > 0) {
+		list = append(list, layer{"heat", u.heatCard(v), 1, true})
+	}
+	return list
+}
+
+// cards lays cards out one under the other, or side by side in a wide widget,
+// and says how tall they are. With up they start at the bottom of r instead.
+// The first card has the same place whether or not others follow.
+func (u *ui) cards(gtx layout.Context, r image.Rectangle, list []layer, up bool) int {
 	if len(list) == 0 {
 		return 0
 	}
 	pad, space := gtx.Dp(cardPad), gtx.Dp(cardGap)
-	wide := r.Dx() >= gtx.Dp(620) && !u.full
+	wide := r.Dx() >= gtx.Dp(620) && !u.full && list[0].view
 	w := r.Dx()
-	x := r.Min.X
 	if wide {
 		w = (r.Dx() - space) / 2
-		if len(list) == 1 {
-			w = min(r.Dx(), gtx.Dp(460))
-			x += (r.Dx() - w) / 2
-		}
+	} else if r.Dx() >= gtx.Dp(620) && !u.full {
+		w = gtx.Dp(460)
+		r.Min.X += (r.Dx() - w) / 2
 	}
-	var calls []op.CallOp
-	var highs []int
-	for _, c := range list {
+	x, used := r.Min.X, 0
+	for _, l := range list {
 		g := gtx
 		g.Constraints = layout.Constraints{Max: image.Pt(w-2*pad, 1<<20)}
 		rec := op.Record(gtx.Ops)
-		d := c(g)
-		calls = append(calls, rec.Stop())
-		highs = append(highs, d.Size.Y+2*pad)
-	}
-	if wide && len(list) == 2 {
-		highs[0] = max(highs[0], highs[1])
-		highs[1] = highs[0]
-	}
-	y, used := r.Min.Y, 0
-	for i := range list {
-		if u.measuring {
-			if used += highs[i]; i > 0 && !wide {
-				used += space
-			} else if wide {
-				used = highs[i]
+		d := l.w(g)
+		call := rec.Stop()
+		high := d.Size.Y + 2*pad
+		from := used
+		if wide {
+			from = 0
+			used = max(used, high)
+		} else {
+			if from > 0 {
+				from += space
 			}
+			used = from + high
+		}
+		if u.measuring {
 			continue
 		}
-		box := image.Rect(x, y, x+w, y+highs[i])
-		// A new card comes up from under the one above.
-		t := u.ease(gtx, "card "+names[i], 1, 340*time.Millisecond)
+		box := image.Rect(x, r.Min.Y+from, x+w, r.Min.Y+from+high)
+		slide := -float32(gtx.Dp(22)) // a new card comes out from behind the camera's side
+		if up {
+			box = image.Rect(x, r.Max.Y-from-high, x+w, r.Max.Y-from)
+			slide = -slide
+		}
+		long := 340 * time.Millisecond
+		if l.goal == 0 {
+			long = leaving
+		}
+		t := u.ease(gtx, "card "+l.name, l.goal, long)
 		func() {
 			defer paint.PushOpacity(gtx.Ops, t).Pop()
-			defer op.Offset(image.Pt(0, -int((1-t)*float32(gtx.Dp(22))))).Push(gtx.Ops).Pop()
-			u.card(gtx, names[i], box)
+			defer op.Offset(image.Pt(0, int((1-t)*slide))).Push(gtx.Ops).Pop()
+			u.card(gtx, l.name, box)
 			defer op.Offset(box.Min.Add(image.Pt(pad, pad))).Push(gtx.Ops).Pop()
-			calls[i].Add(gtx.Ops)
+			call.Add(gtx.Ops)
 		}()
-		used = max(used, box.Max.Y-r.Min.Y)
-		if i == 0 && !u.camShown && !u.drawAside {
+		u.boxes = append(u.boxes, box)
+		if from == 0 && x == r.Min.X && !u.camShown && !u.drawAside {
 			u.cardCorner(gtx, box)
 		}
 		if wide {
 			x += w + space
-		} else {
-			y = box.Max.Y + space
 		}
-	}
-	if u.measuring {
-		return used
 	}
 	return used
 }
@@ -854,7 +1000,6 @@ func (u *ui) input(gtx layout.Context, v sight) {
 	did(&u.topKey, u.toggleTop)
 	did(&u.topRow, u.toggleTop)
 	did(&u.infoKey, func() { u.resize(gtx) })
-	did(&u.popKey, u.popOut)
 	did(&u.fullKey, u.fullscreen)
 	did(&u.inKey, func() { u.zoomTo(u.zoom*1.25, u.camMiddle()) })
 	did(&u.outKey, func() { u.zoomTo(u.zoom/1.25, u.camMiddle()) })
@@ -952,7 +1097,7 @@ func (u *ui) show(s sheet) {
 		u.trying, u.failed, u.hint = nil, nil, ""
 	}
 	if s == sheetAdd && u.open != sheetAdd {
-		u.newTile = tile{Printer: u.config().Printer, Size: middle, Blind: true}
+		u.newTile = u.hub.suggest(u.config().Printer)
 	}
 	u.open = s
 }
@@ -1087,18 +1232,6 @@ func (u *ui) hush(v sight) (hidden bool) {
 
 // say puts a few words on the picture for a moment.
 func (u *ui) say(gtx layout.Context, s string) { u.note, u.noteAt = s, gtx.Now }
-
-// popOut gives the camera a widget of its own and leaves the print here.
-func (u *ui) popOut() {
-	was := u.config()
-	if was.Blind || was.Size == small || u.full {
-		return
-	}
-	cam := was
-	cam.Size = small
-	u.configure(func(t *tile) { t.Blind, t.Width = true, tile{Blind: true, Size: t.Size}.usual() })
-	u.spawn(cam)
-}
 
 func (u *ui) spawn(t tile) {
 	t.OnTop = u.config().OnTop

@@ -31,6 +31,7 @@ type settings struct {
 	AlertsOff bool `json:"alerts_off,omitempty"`
 	KeepAlive bool `json:"camera_on_while_printing,omitempty"`
 	TrayTold  bool `json:"tray_explained,omitempty"`
+	NoTwins   bool `json:"twin_cards_removed,omitempty"`
 
 	// From version 2, read once.
 	OldPlace []int `json:"window,omitempty"`
@@ -176,6 +177,10 @@ func loadSettings() (s settings) {
 		}
 		s.Widgets = []tile{w}
 	}
+	if !s.NoTwins {
+		s.Widgets = withoutTwins(s.Widgets)
+		s.NoTwins = true
+	}
 	for i := range s.Widgets {
 		w := &s.Widgets[i]
 		w.Size = max(small, min(large, w.Size))
@@ -206,4 +211,13 @@ func (s settings) save() {
 	if err != nil {
 		log.Print("settings not saved: ", err)
 	}
+}
+
+// withoutTwins drops the print cards that "Pop the camera out" left behind up
+// to version 3.1: the ones for a printer whose camera has a widget too. It's
+// done once, so one that is added on purpose later stays.
+func withoutTwins(list []tile) []tile {
+	return slices.DeleteFunc(slices.Clone(list), func(t tile) bool {
+		return t.Blind && slices.ContainsFunc(list, func(o tile) bool { return !o.Blind && o.Printer == t.Printer })
+	})
 }

@@ -124,8 +124,12 @@ func (u *ui) tools(gtx layout.Context, v sight) {
 			groups = append(groups, []tool{{b: &u.topKey, icon: "pin", lit: v.tile.OnTop, tip: "Keep on top"}})
 		}
 		zoom := []tool{{b: &u.outKey, icon: "minus", tip: "Zoom out"}}
-		if u.zoom > 1 && wide >= gtx.Dp(330) {
-			zoom = append(zoom, tool{b: &u.resetKey, wide: fmt.Sprintf("%.1f×", u.zoom), tip: "Whole picture"})
+		if wide >= gtx.Dp(330) { // always there, so that the keys beside it stay put
+			say := "1×"
+			if u.zoom > 1 {
+				say = fmt.Sprintf("%.1f×", u.zoom)
+			}
+			zoom = append(zoom, tool{b: &u.resetKey, wide: say, tip: "Whole picture"})
 		}
 		zoom = append(zoom, tool{b: &u.inKey, icon: "plus", tip: "Zoom in"})
 		groups = append(groups, zoom)
@@ -135,9 +139,6 @@ func (u *ui) tools(gtx layout.Context, v sight) {
 		full, tip := "maximize", "Full screen"
 		if u.full {
 			full, tip = "minimize", "Leave full screen"
-		}
-		if v.tile.Size != small && !u.full && wide >= gtx.Dp(370) {
-			last = append(last, tool{b: &u.popKey, icon: "picture-in-picture-2", tip: "Pop the camera out"})
 		}
 		more := [3]string{"Show the print too", "Show everything", "Show only the camera"}[v.tile.Size]
 		if u.full {
@@ -982,6 +983,11 @@ func (u *ui) addCard(v sight) layout.Widget {
 		kids := []layout.FlexChild{
 			layout.Rigid(u.label(19, "Add a widget", paper, bold)), gap(14),
 			layout.Rigid(u.sizePick(&u.looks, n, v)), gap(6),
+		}
+		if v.shownAlready(n) {
+			kids = append(kids, gap(4), layout.Rigid(u.prose(12.5, "Another widget already shows this.", amber, medium, text.Start)), gap(2))
+		}
+		kids = append(kids,
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return u.camRow.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 					return layout.Inset{Top: 11, Bottom: 11}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -990,8 +996,7 @@ func (u *ui) addCard(v sight) layout.Widget {
 					})
 				})
 			}),
-			layout.Rigid(hairline), gap(12),
-		}
+			layout.Rigid(hairline), gap(12))
 		u.havePicks(len(v.set.printers))
 		for i, p := range v.set.printers {
 			kids = append(kids, layout.Rigid(u.choiceRow(&u.picks[i], p.host, "", p.id() == n.Printer)), gap(8))
@@ -1025,9 +1030,19 @@ func about(t tile) string {
 	}
 	return [3]string{
 		"Just the picture, with nothing under it.",
-		"The picture, with the print's percent, time left and layers under it.",
-		"The picture, the print, temperatures and AMS filament.",
+		"Adds the print: percent, time left and layers.",
+		"Adds temperatures and AMS filament, too.",
 	}[t.Size]
+}
+
+// shownAlready says whether there is a widget with all that n would have.
+func (v sight) shownAlready(n tile) bool {
+	for _, t := range v.tiles {
+		if t.Printer == n.Printer && (n.Blind || !t.Blind) && (t.Size >= n.Size || n.Blind && n.Size == small && !t.Blind) {
+			return true
+		}
+	}
+	return false
 }
 
 // sizePick shows what each size has on it, as a little drawing and in words.
@@ -1065,7 +1080,7 @@ func (u *ui) sizePick(b *[3]widget.Clickable, now tile, v sight) layout.Widget {
 		}
 		say := about(now)
 		if now.Size == large && b == &u.sizes && !(v.job.fresh(gtx.Now) && (len(v.job.nozzles) > 0 || len(v.job.ams) > 0)) {
-			say += " The printer isn't sharing the last two right now."
+			say = "The printer isn't sharing temperatures right now." // one line, so nothing below it moves
 		}
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 			layout.Rigid(u.label(13, "What this widget shows", mist, medium)), gap(9),

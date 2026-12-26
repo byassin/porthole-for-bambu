@@ -523,7 +523,7 @@ func (n *nativeWindow) paint(size image.Point) error {
 	flatten(n.bits, n.shot.Pix, size.X, size.Y, n.shot.Stride)
 
 	m := int(margin*n.scale + .5)
-	shift, main := n.u.shift, n.u.mainRect.Size().Add(image.Pt(2*m, 2*m))
+	shift, main := n.u.shift, n.u.anchor.Size().Add(image.Pt(2*m, 2*m))
 	changed := size != n.size || shift != n.shift || main != n.mainSize
 	place := true
 	switch {
@@ -543,7 +543,7 @@ func (n *nativeWindow) paint(size image.Point) error {
 		// A widget that grows stays on the screen, and goes back when it can.
 		_, in := n.monitor()
 		x, y := n.restX-shift.X, n.restY-shift.Y
-		n.at = image.Pt(max(min(x, in.Max.X+m-size.X), min(x, in.Min.X-m)), max(min(y, in.Max.Y+m-size.Y), min(y, in.Min.Y-m)))
+		n.at = image.Pt(max(min(x, in.Max.X+m-size.X), min(n.restX, in.Min.X-m)), max(min(y, in.Max.Y+m-size.Y), min(n.restY, in.Min.Y-m)))
 	default:
 		place = false // it may be on its way somewhere with the mouse
 	}
@@ -1067,11 +1067,12 @@ func (n *nativeWindow) part(p image.Point) uintptr {
 		return client
 	}
 	out, in, corner := dp(8), dp(5), dp(20)
-	if !p.In(box.Inset(-out)) {
-		return through // the shadow isn't there to be clicked
+	near := n.u.camShown && p.In(n.u.camRect.Inset(-out))
+	for _, r := range n.u.boxes {
+		near = near || p.In(r.Inset(-out)) && r != n.u.sideRect
 	}
-	if n.u.aside && p.In(n.u.sideRect.Inset(-1)) {
-		return through
+	if !near {
+		return through // the shadow isn't there to be clicked
 	}
 	grab := func(r image.Rectangle, top bool) uintptr {
 		if !p.In(r.Inset(-out)) {
@@ -1107,6 +1108,9 @@ func (n *nativeWindow) part(p image.Point) uintptr {
 	if n.u.camShown {
 		if e := grab(n.u.camRect, true); e != 0 {
 			return e
+		}
+		if n.u.spot == spotRight || n.u.spot == spotLeft {
+			return client
 		}
 	}
 	if e := grab(box, !n.u.camShown); e != 0 {
@@ -1150,16 +1154,16 @@ func (n *nativeWindow) stretch(p image.Point) {
 	_, in := n.monitor()
 	box, most := n.pullMain.Inset(int(margin*n.scale)), maxWidth
 	if left := n.pull == 10 || n.pull == 13 || n.pull == 16; left {
-		most = min(most, int(float32(box.Max.X-in.Min.X)/n.scale))
+		most = min(most, int(float32(box.Max.X-in.Min.X-n.u.extra.left)/n.scale))
 	} else {
-		most = min(most, int(float32(in.Max.X-box.Min.X)/n.scale))
+		most = min(most, int(float32(in.Max.X-box.Min.X-n.u.extra.right)/n.scale))
 	}
 	if n.u.camShown {
-		high := in.Max.Y - box.Min.Y
+		high := in.Max.Y - box.Min.Y - n.u.extra.below
 		if n.pull >= 12 && n.pull <= 14 {
-			high = box.Max.Y - in.Min.Y
+			high = box.Max.Y - in.Min.Y - n.u.extra.above
 		}
-		most = min(most, int(float32(high-n.u.restH)*k/n.scale))
+		most = min(most, int(float32(high)*k/n.scale))
 	}
 	n.u.hub.mu.Lock()
 	t := &n.u.tile
@@ -1171,7 +1175,7 @@ func (n *nativeWindow) stretch(p image.Point) {
 // sized remembers how wide the widget became, which is less than was asked
 // for when the screen isn't tall enough.
 func (n *nativeWindow) sized() {
-	w := int(float32(n.u.mainRect.Dx())/n.scale + .5)
+	w := int(float32(n.u.anchor.Dx())/n.scale + .5)
 	n.u.hub.mu.Lock()
 	if w < n.u.tile.Width && n.u.camShown {
 		n.u.tile.Width = max(n.u.tile.least(), w)

@@ -1,4 +1,4 @@
-PORTHOLE FOR BAMBU 3.1
+PORTHOLE FOR BAMBU 3.2
 Your Bambu Lab X2D as widgets on your desktop, with its live camera.
 
 START
@@ -28,10 +28,12 @@ Ctrl+Alt+P          show or hide your widgets from anywhere
 
 WIDGETS
 Small shows only the camera. Medium adds the print. Large adds temperatures and
-AMS filament. Settings opens beside the widget, so you see each one as you pick.
+AMS filament. The camera stays where it is when you switch: the cards go under
+it, above it or beside it, wherever there's room.
 Add a widget gives you another, with or without the camera, for any printer
-you've used. The button with a small window in its corner pops the
-camera out into a widget of its own. Remove a widget from its Settings.
+you've used. Remove a widget from its Settings.
+Print cards that the old "Pop the camera out" button left behind are cleared the
+first time this version opens. One that you add yourself stays.
 
 GOOD TO KNOW
 Closing a widget puts it away. Porthole stays by the clock, watches the print

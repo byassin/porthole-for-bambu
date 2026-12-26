@@ -148,3 +148,83 @@ func TestSheetStandsBeside(t *testing.T) {
 		t.Error("no room at either side, but it isn't under the camera")
 	}
 }
+
+func TestViewsHoldStill(t *testing.T) {
+	for name, free := range map[string]room{
+		"below": {left: 700, right: 700, above: 100, below: 1400, across: 1800},
+		"above": {left: 700, right: 700, above: 900, below: 400, across: 1800},
+		"right": {left: 200, right: 700, above: 300, below: 500, across: 1300},
+		"left":  {left: 900, right: 50, above: 300, below: 500, across: 1350},
+	} {
+		b := newBench(t, tile{Printer: "S", Size: small, Width: 400}, image.Pt(460, 1500))
+		b.u.room = free
+		b.frame()
+		b.frame()
+		// The mouse stays where it is on the screen while the window grows around it.
+		stay := image.Point{}
+		mouse := func(k pointer.Kind) { b.mouse(k, stay.Add(b.u.shift)) }
+		cam := b.u.camRect.Sub(b.u.shift)
+		stay = image.Pt((cam.Min.X+cam.Max.X)/2, cam.Max.Y-14-22)
+		for !b.u.infoKey.Hovered() {
+			if stay.X++; stay.X > cam.Max.X {
+				t.Fatal("no key for the views")
+			}
+			mouse(pointer.Move)
+		}
+		stay.X += 9 // well inside it
+		for i := 1; i <= 7; i++ {
+			mouse(pointer.Press)
+			mouse(pointer.Release)
+			for range 3 {
+				b.frame()
+				if now := b.u.camRect.Sub(b.u.shift); now != cam {
+					t.Fatalf("%s: the camera went from %v to %v", name, cam, now)
+				}
+				all := b.u.mainRect.Sub(b.u.shift).Sub(cam.Min)
+				if all.Min.X < -free.left || all.Min.Y < -free.above || all.Max.X > cam.Dx()+free.right || all.Max.Y > free.below {
+					t.Fatalf("%s: %v is beyond the screen", name, all)
+				}
+			}
+			if got := b.u.config().Size; got != i%3 || b.u.full || b.u.open != sheetNone {
+				t.Fatalf("%s: after %d clicks in one place: size %d, full %v, sheet %v", name, i, got, b.u.full, b.u.open)
+			}
+		}
+		for i := range 3 { // and so does Settings beside it
+			b.u.configure(func(t *tile) { t.Size = i })
+			b.u.show(sheetSettings)
+			b.frame()
+			b.frame()
+			if i == 0 {
+				cam = b.u.sideRect.Sub(b.u.shift)
+			} else if now := b.u.sideRect.Sub(b.u.shift); now.Min != cam.Min {
+				t.Errorf("%s: settings went from %v to %v", name, cam, now)
+			}
+			b.u.show(sheetNone)
+		}
+	}
+}
+
+func TestZoomKeyStays(t *testing.T) {
+	b := newBench(t, tile{Printer: "S", Size: small, Width: 400}, image.Pt(460, 1500))
+	p := image.Pt(b.u.camRect.Min.X, b.u.camRect.Max.Y-36)
+	for !b.u.inKey.Hovered() && p.X < 460 {
+		p.X++
+		b.mouse(pointer.Move, p)
+	}
+	last := float32(1)
+	for range 4 {
+		b.click(p)
+		if b.u.zoom <= last {
+			t.Fatalf("zoom %v after %v", b.u.zoom, last)
+		}
+		last = b.u.zoom
+	}
+}
+
+func TestTwinsAreRemovedOnce(t *testing.T) {
+	list := []tile{{Printer: "A", Size: middle, Blind: true}, {Printer: "A", Size: large}, {Printer: "B", Size: small, Blind: true}, {Printer: "A", Size: large, Blind: true}}
+	got := withoutTwins(list)
+	if len(got) != 2 || got[0].Blind || got[1].Printer != "B" || len(list) != 4 || !list[0].Blind {
+		t.Errorf("left with %v", got)
+	}
+}

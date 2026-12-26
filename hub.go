@@ -220,6 +220,19 @@ func (h *hub) redrawAll() {
 	}
 }
 
+// suggest is what "Add a widget" starts with: a printer that no widget shows
+// yet, or else only the time left of this one.
+func (h *hub) suggest(printer string) tile {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, p := range h.set.printers {
+		if !slices.ContainsFunc(h.uis, func(u *ui) bool { return u.tile.Printer == p.id() }) {
+			return tile{Printer: p.id(), Size: middle}
+		}
+	}
+	return tile{Printer: printer, Size: small, Blind: true}
+}
+
 // open gets a widget ready; its window comes next.
 func (h *hub) open(t tile) *ui {
 	u := newUI(h, t)
