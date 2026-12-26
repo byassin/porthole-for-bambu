@@ -25,20 +25,56 @@ func (t target) same(o target) bool {
 // own encryption, so the file is useless to another person or another PC.
 type settings struct {
 	saved
-	Others []saved `json:"other_printers,omitempty"` // used before, newest first
-	OnTop  bool    `json:"on_top"`
-	Place  []int   `json:"window,omitempty"` // x, y, width, height
-	Max    bool    `json:"maximised,omitempty"`
+	Others  []saved `json:"other_printers,omitempty"` // newest first
+	Widgets []tile  `json:"widgets,omitempty"`
 
 	AlertsOff bool `json:"alerts_off,omitempty"`
 	KeepAlive bool `json:"camera_on_while_printing,omitempty"`
-	Details   bool `json:"show_details,omitempty"`
 	TrayTold  bool `json:"tray_explained,omitempty"`
-	Fill      bool `json:"fill_window,omitempty"`
-	LockShape bool `json:"lock_shape,omitempty"`
 
-	cur    target
-	others []target
+	// From version 2, read once.
+	OldPlace []int `json:"window,omitempty"`
+	OldOnTop bool  `json:"on_top,omitempty"`
+	OldFill  bool  `json:"fill_window,omitempty"`
+
+	printers []target // the main one first
+}
+
+// tile is one floating widget: what it shows, and where.
+type tile struct {
+	Printer string `json:"printer"` // its serial number, or address if that isn't known
+	Size    int    `json:"size"`    // small, medium, large
+	Blind   bool   `json:"no_camera,omitempty"`
+	OnTop   bool   `json:"on_top,omitempty"`
+	Place   []int  `json:"place,omitempty"` // left and top on the screen, in its pixels
+	Width   int    `json:"width,omitempty"` // in the units of a normal screen
+	Free    bool   `json:"free_shape,omitempty"`
+	Height  int    `json:"camera_height,omitempty"`
+	Fill    bool   `json:"fill,omitempty"`
+}
+
+const (
+	small, middle, large = 0, 1, 2
+
+	maxWidth = 2400
+)
+
+// The widths of a widget's cards, in the units of a normal screen.
+func (t tile) least() int {
+	if t.Blind {
+		return 230
+	}
+	return 300
+}
+
+func (t tile) usual() int {
+	switch {
+	case !t.Blind:
+		return 400
+	case t.Size == small:
+		return 250
+	}
+	return 340
 }
 
 type saved struct {
@@ -52,7 +88,7 @@ func (s saved) open() target {
 	if len(s.Locked) > 0 {
 		plain, err := unlock(s.Locked)
 		if err != nil {
-			log.Print("saved code can't be opened on this PC: ", err)
+			log.Print("saved code can't be opened on this computer: ", err)
 		}
 		t.code = string(plain)
 	}
@@ -71,27 +107,43 @@ func (t target) close() saved {
 	return s
 }
 
-// known returns the printer with its saved code, if it has been used before.
-func (s *settings) known(t target) (target, bool) {
-	for _, k := range append([]target{s.cur}, s.others...) {
-		if k.host != "" && k.code != "" && k.same(t) {
+func (t target) id() string {
+	if t.serial != "" {
+		return t.serial
+	}
+	return t.host
+}
+
+// find returns the saved printer that t is, if there is one.
+func (s *settings) find(t target) (target, bool) {
+	for _, k := range s.printers {
+		if k.same(t) {
 			return k, true
 		}
 	}
 	return target{}, false
 }
 
-// switchTo makes t the printer to watch and keeps the one before it.
-func (s *settings) switchTo(t target) {
-	old := s.cur
-	s.cur = t
-	if old.host != "" && old.code != "" && !old.same(t) {
-		s.others = append([]target{old}, s.others...)
+func (s *settings) byID(id string) (target, bool) {
+	for _, k := range s.printers {
+		if id != "" && (k.serial == id || k.host == id) {
+			return k, true
+		}
 	}
-	s.others = slices.DeleteFunc(s.others, t.same)
-	if len(s.others) > 8 {
-		s.others = s.others[:8]
+	return target{}, false
+}
+
+// remember saves a printer, or what's new about it, and returns the name it
+// went by before.
+func (s *settings) remember(t target) (old string) {
+	i := slices.IndexFunc(s.printers, t.same)
+	if i < 0 {
+		s.printers = append(s.printers, t)
+		return ""
 	}
+	old = s.printers[i].id()
+	s.printers[i] = t
+	return old
 }
 
 func dataDir() string {
@@ -106,25 +158,47 @@ func dataDir() string {
 
 func loadSettings() (s settings) {
 	b, err := os.ReadFile(filepath.Join(dataDir(), "settings.json"))
-	if err != nil {
-		return s
+	if err == nil {
+		if err := json.Unmarshal(b, &s); err != nil {
+			log.Print("settings not readable, starting fresh: ", err)
+			s = settings{}
+		}
 	}
-	if err := json.Unmarshal(b, &s); err != nil {
-		log.Print("settings not readable, starting fresh: ", err)
-		return settings{}
+	for _, o := range append([]saved{s.saved}, s.Others...) {
+		if o.Host != "" {
+			s.printers = append(s.printers, o.open())
+		}
 	}
-	s.cur = s.saved.open()
-	for _, o := range s.Others {
-		s.others = append(s.others, o.open())
+	if len(s.Widgets) == 0 {
+		w := tile{Size: large, OnTop: s.OldOnTop, Fill: s.OldFill}
+		if len(s.OldPlace) == 4 {
+			w.Place = s.OldPlace[:2]
+		}
+		if len(s.printers) > 0 {
+			w.Printer = s.printers[0].id()
+		}
+		s.Widgets = []tile{w}
 	}
+	for i := range s.Widgets {
+		w := &s.Widgets[i]
+		w.Size = max(small, min(large, w.Size))
+		if w.Width == 0 {
+			w.Width = w.usual()
+		}
+		w.Width = max(w.least(), min(maxWidth, w.Width))
+	}
+	s.OldPlace, s.OldOnTop, s.OldFill = nil, false, false
 	return s
 }
 
 func (s settings) save() {
-	s.saved = s.cur.close()
-	s.Others = nil
-	for _, o := range s.others {
-		s.Others = append(s.Others, o.close())
+	s.saved, s.Others = saved{}, nil
+	for i, p := range s.printers {
+		if i == 0 {
+			s.saved = p.close()
+		} else {
+			s.Others = append(s.Others, p.close())
+		}
 	}
 	b, _ := json.MarshalIndent(s, "", "  ")
 	path := filepath.Join(dataDir(), "settings.json")

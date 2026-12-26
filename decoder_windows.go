@@ -87,6 +87,7 @@ type outputDataBuffer struct {
 }
 
 type decoder struct {
+	ring   *reel
 	mft    *comObj
 	stride int
 	planeH int
@@ -98,7 +99,7 @@ type decoder struct {
 }
 
 // newDecoder must be called, used and closed on one locked OS thread.
-func newDecoder(width, height int, full bool) (*decoder, error) {
+func newDecoder(ring *reel, width, height int, full bool) (*decoder, error) {
 	if err := windows.CoInitializeEx(0, windows.COINIT_MULTITHREADED); err != nil && err != syscall.Errno(1) {
 		return nil, err
 	}
@@ -108,7 +109,7 @@ func newDecoder(width, height int, full bool) (*decoder, error) {
 	if hr, _, _ := procMFStartup.Call(0x00020070, 0); failed(hr) {
 		return nil, hrErr("MFStartup", hr)
 	}
-	d := &decoder{width: width, height: height, full: full}
+	d := &decoder{ring: ring, width: width, height: height, full: full}
 	hr, _, _ := procCoCreateInstance.Call(uintptr(unsafe.Pointer(clsidH264Decoder)), 0, 1,
 		uintptr(unsafe.Pointer(iidTransform)), uintptr(unsafe.Pointer(&d.mft)))
 	if failed(hr) || d.mft == nil {
@@ -270,7 +271,7 @@ func (d *decoder) drain(out func(*picture)) error {
 }
 
 func (d *decoder) emit(sample *comObj, out func(*picture)) error {
-	if unseen.Load() {
+	if d.ring.unseen.Load() {
 		out(nil) // keep decoding, so the picture is there at once, but skip the colour work
 		return nil
 	}
@@ -297,7 +298,7 @@ func (d *decoder) emit(sample *comObj, out func(*picture)) error {
 		h = d.planeH
 	}
 	data := unsafe.Slice(p, need)
-	pic := takePicture(w, h)
+	pic := d.ring.take(w, h)
 	nv12ToRGBA(pic.img, data[:d.stride*d.planeH], data[d.stride*d.planeH:], d.stride, d.stride, d.full)
 	out(pic)
 	return nil

@@ -5,10 +5,10 @@ package main
 // Linux is only used to develop and test; there is no tray here.
 
 import (
+	"image"
+	"image/png"
 	"log"
 	"os"
-
-	"gioui.org/app"
 )
 
 const (
@@ -25,25 +25,25 @@ func unlock(b []byte) ([]byte, error) { return b, nil }
 func alreadyOpen() bool               { return false }
 func crashLog(*os.File)               {}
 
-type nativeWindow struct{}
+func wallpaperName() string { return os.Getenv("PORTHOLE_WALL") }
 
-func (*nativeWindow) attach(app.ViewEvent, []int, bool, bool) {}
-func (*nativeWindow) resettle()                               {}
-func (*nativeWindow) place() ([]int, bool, bool)              { return nil, false, false }
-func (*nativeWindow) hidden() bool                            { return false }
-func (*nativeWindow) canHide() bool                           { return false }
-func (*nativeWindow) setOnTop(bool)                           {}
-func (*nativeWindow) setShape(float32)                        {}
-func (*nativeWindow) show()                                   {}
-func (*nativeWindow) hide()                                   {}
-func (*nativeWindow) toggle()                                 {}
-func (*nativeWindow) close()                                  { os.Exit(0) }
+func wallpaper(name string) image.Image {
+	f, err := os.Open(name)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	img, err := png.Decode(f)
+	if err != nil {
+		return nil
+	}
+	return img
+}
 
 type trayHooks struct {
-	open, toggle, quit func()
-	options            func() (alerts, keep bool)
-	flip               func(id int)
-	leaving            func()
+	open, toggle, add, quit func()
+	options                 func() (alerts, keep bool)
+	flip                    func(id int)
 }
 
 type tray struct{}

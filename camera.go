@@ -34,9 +34,9 @@ var (
 )
 
 // watch shows the camera until ctx ends or something breaks.
-func watch(ctx context.Context, host, code string, show func(*picture)) error {
+func watch(ctx context.Context, host, code string, ring *reel, show func(*picture)) error {
 	seen := false
-	err := stream(ctx, host, code, func(p *picture) { seen = true; show(p) })
+	err := stream(ctx, host, code, ring, func(p *picture) { seen = true; show(p) })
 	if seen || err == nil || errors.Is(err, errCode) || errors.Is(err, errSwitch) || errors.Is(err, errAway) || errors.Is(err, errNoDecoder) {
 		return err
 	}
@@ -44,7 +44,7 @@ func watch(ctx context.Context, host, code string, show func(*picture)) error {
 	return fmt.Errorf("%w (%w)", errBusy, err)
 }
 
-func stream(ctx context.Context, host, code string, show func(*picture)) error {
+func stream(ctx context.Context, host, code string, ring *reel, show func(*picture)) error {
 	addr := net.JoinHostPort(host, cameraPort)
 	if c, err := (&net.Dialer{Timeout: 4 * time.Second}).DialContext(ctx, "tcp", addr); err != nil {
 		if portOpen(ctx, net.JoinHostPort(host, "8883")) {
@@ -126,10 +126,10 @@ func stream(ctx context.Context, host, code string, show func(*picture)) error {
 		defer close(reading)
 		ended <- conn.Start()
 	}()
-	return decodeLoop(ctx, units, ended, show)
+	return decodeLoop(ctx, units, ended, ring, show)
 }
 
-func decodeLoop(ctx context.Context, units <-chan []byte, ended <-chan error, show func(*picture)) error {
+func decodeLoop(ctx context.Context, units <-chan []byte, ended <-chan error, ring *reel, show func(*picture)) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
@@ -164,7 +164,7 @@ func decodeLoop(ctx context.Context, units <-chan []byte, ended <-chan error, sh
 						dec.close()
 						dec = nil
 					}
-					d, err := newDecoder(int(info.Width()), int(info.Height()), info.PixFmt() == "yuvj420p")
+					d, err := newDecoder(ring, int(info.Width()), int(info.Height()), info.PixFmt() == "yuvj420p")
 					if err != nil {
 						return err
 					}

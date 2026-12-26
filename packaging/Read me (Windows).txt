@@ -1,5 +1,5 @@
-BAMBU PORTHOLE 2
-A small live window into your Bambu Lab X2D.
+BAMBU PORTHOLE 3
+Your Bambu Lab X2D as widgets on your desktop, with its live camera.
 
 START
 1. On the printer: Settings, General, turn on LAN Only Liveview.
@@ -8,24 +8,33 @@ START
    Windows may say it doesn't know the app: More info, Run anyway.
 3. Type the access code from the printer's screen (Settings, Network), press Watch.
 
-Coming from the first version? Quit it, then open this one. Your printer and
-its code are already there. You can delete the old folder.
+Coming from version 1 or 2? Quit it, then open this one. Your printer and its
+code are already there. You can delete the old folder.
 
 USING IT
-Move the mouse for the buttons.
-Scroll or + and -   zoom, and drag to move around. 0 goes back.
-F or double-click   full screen
-L                   fill the window, or fit the whole picture
-I                   temperatures, print and AMS
+Drag a widget by the picture or a card. Drag its sides or bottom to size it.
+Move the mouse over it for the buttons.
+
+Scroll or + and -   zoom, then drag to look around. 0 goes back.
+F or double-click   full screen, and Esc to leave
+I                   small, medium or large
+N                   add a widget
 T                   keep on top
-Ctrl+Alt+P          open or hide Porthole from anywhere
+L                   fill or fit, in full screen or with the shape unlocked
+Ctrl+Alt+P          show or hide your widgets from anywhere
+
+WIDGETS
+Add a widget gives you Small, Medium or Large, with or without the camera, for
+any printer you've used. The button with a small window in its corner pops the
+camera out into a widget of its own. Remove a widget from its Settings.
 
 GOOD TO KNOW
-Closing the window leaves Porthole by the clock, where it watches the print and
-alerts you. Right-click its icon to quit.
-A hidden window lets go of the camera, so another app can use it. In Settings
+Closing a widget puts it away. Porthole stays by the clock, watches the print
+and alerts you. Click its icon to bring everything back, right-click it to quit.
+A hidden widget lets go of the camera, so another app can use it. In Settings
 you can keep it on while printing.
 Porthole only listens. It can't start, pause, stop or change anything.
+The cards' glass is made from a blurred copy of your own wallpaper, on this PC.
 The access code stays on this PC, locked to your Windows account, in
 %APPDATA%\Porthole. The file porthole.log there says what happened if the
 picture won't come. It never holds the code.

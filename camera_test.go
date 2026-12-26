@@ -16,13 +16,13 @@ func TestWatch(t *testing.T) {
 	if host == "" {
 		t.Skip("no printer")
 	}
-	if err := watch(context.Background(), host, "wrong123", func(*picture) {}); err != errCode {
+	if err := watch(context.Background(), host, "wrong123", new(reel), func(*picture) {}); err != errCode {
 		t.Fatalf("wrong code gave %v", err)
 	}
 	ctx, stop := context.WithTimeout(context.Background(), 8*time.Second)
 	defer stop()
 	start, n := time.Now(), 0
-	err := watch(ctx, host, os.Getenv("PORTHOLE_CODE"), func(p *picture) {
+	err := watch(ctx, host, os.Getenv("PORTHOLE_CODE"), new(reel), func(p *picture) {
 		if n++; n == 1 {
 			t.Logf("first picture after %v, %v", time.Since(start), p.img.Rect)
 		}
@@ -55,7 +55,7 @@ func TestDecodeForLong(t *testing.T) {
 	var n, opened int
 	var spent time.Duration
 	for time.Now().Before(end) {
-		d, err := newDecoder(1920, 1440, false)
+		d, err := newDecoder(new(reel), 1920, 1440, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -80,10 +80,11 @@ func TestDecodeForLong(t *testing.T) {
 func BenchmarkColours(b *testing.B) {
 	y, uv := make([]byte, 1920*1440), make([]byte, 1920*720)
 	for i := 0; i < b.N; i++ {
-		nv12ToRGBA(takePicture(1920, 1440).img, y, uv, 1920, 1920, false)
+		nv12ToRGBA(new(reel).take(1920, 1440).img, y, uv, 1920, 1920, false)
 	}
 }
 
+// Saves the pretend printer as this computer's printer, for the build's own checks.
 // Saves the pretend printer as this computer's printer, for the build's own checks.
 func TestSeed(t *testing.T) {
 	host := os.Getenv("PORTHOLE_HOST")
@@ -91,10 +92,11 @@ func TestSeed(t *testing.T) {
 		t.Skip()
 	}
 	s := loadSettings()
-	s.switchTo(target{host: host, code: os.Getenv("PORTHOLE_CODE")})
-	s.Details = true
+	s.remember(target{host: host, code: os.Getenv("PORTHOLE_CODE")})
+	s.Widgets[0].Printer = host
 	s.save()
-	if got := loadSettings().cur.code; got != os.Getenv("PORTHOLE_CODE") {
+	r := loadSettings()
+	if k, ok := r.byID(host); !ok || k.code != os.Getenv("PORTHOLE_CODE") {
 		t.Fatal("the code didn't survive being locked")
 	}
 }

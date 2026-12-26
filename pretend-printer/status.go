@@ -20,12 +20,12 @@ func control() map[string]any {
 }
 func ctl(k string) any { return control()[k] }
 
-const report = `{"command":"push_status","gcode_state":"RUNNING","mc_percent":49,"mc_remaining_time":117,"layer_num":59,"total_layer_num":120,
-"stg_cur":0,"subtask_name":"Desk clock, plate 1","print_error":0,"hms":[],
+const report = `{"command":"push_status","gcode_state":"RUNNING","mc_percent":57,"mc_remaining_time":73,"layer_num":162,"total_layer_num":284,
+"stg_cur":0,"subtask_name":"Twisted vase","print_error":0,"hms":[],
 "device":{"extruder":{"state":33042,"info":[{"id":0,"temp":38},{"id":1,"temp":14418140}]},"bed":{"info":{"temp":3604535}},"ctc":{"info":{"temp":31}}},
-"ams":{"tray_now":"2","ams":[{"id":"0","humidity":"4","humidity_raw":"21","temp":"27.6","tray":[
-{"id":"0","tray_type":"PLA","tray_color":"161616FF","remain":80},{"id":"1","tray_type":"PLA","tray_color":"C12E1FFF","remain":45},
-{"id":"2","tray_type":"PETG","tray_color":"E8E4DCFF","remain":62},{"id":"3","tray_type":"PLA","tray_color":"E4B45BFF","remain":-1}]}]}}`
+"ams":{"tray_now":"0","ams":[{"id":"0","humidity":"4","humidity_raw":"21","temp":"27.6","tray":[
+{"id":"0","tray_type":"PLA","tray_color":"14C2B8FF","remain":72},{"id":"1","tray_type":"PETG","tray_color":"F2F4F6FF","remain":45},
+{"id":"2","tray_type":"PLA","tray_color":"FF7A3CFF","remain":62},{"id":"3","tray_type":"","tray_color":"00000000","remain":-1}]}]}}`
 
 func status(l net.Listener, code string) {
 	for {

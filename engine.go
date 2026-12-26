@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log"
 	"runtime/debug"
-	"slices"
 	"sync"
 	"time"
 )
@@ -21,112 +20,75 @@ const (
 	phaseSwitch // LAN Only Liveview is off
 	phaseAway   // printer off or gone from the network
 	phaseBusy   // it answers, but another viewer seems to have the camera
-	phaseCode   // the printer says no to the saved code
+	phaseCode   // the printer says no to the code
 )
 
 // A picture older than this isn't live, whatever the connection claims.
 const picFresh = 3 * time.Second
 
-// engine finds the printer, keeps the picture coming and says what's wrong when it can't.
+// engine follows one printer: it keeps the picture coming while anyone
+// watches, listens to the print, and says what's wrong when it can't.
 type engine struct {
-	mu       sync.Mutex
-	set      settings // set.cur is the saved printer; only a working switch replaces it
-	phase    phase
-	tries    int
-	pic      *picture
-	picAt    time.Time
-	job      job
-	alarm    alarm
-	tray     tray
-	hidden   bool    // nobody can see the window
-	wanted   bool    // the camera should be connected
-	choosing bool    // the Change printer screen is open
-	trial    *target // a new printer being tried, not saved yet
-	failed   error   // why the last trial didn't work
-	found    []printer
-	scanned  bool
+	hub *hub
 
-	cancel, jobCancel       context.CancelFunc
-	wake, jobWake, scanWake chan struct{}
-	redraw                  func()
+	mu     sync.Mutex
+	t      target
+	phase  phase
+	tries  int
+	pic    *picture
+	picAt  time.Time
+	job    job
+	alarm  alarm
+	eyes   int  // widgets that can be seen and show the camera
+	wanted bool // the camera should be connected
+	trial  func(error)
+
+	ring              reel
+	life              context.Context
+	end               context.CancelFunc
+	cancel, jobCancel context.CancelFunc
+	wake, jobWake     chan struct{}
 }
 
-func newEngine(redraw func()) *engine {
-	e := &engine{set: loadSettings(), redraw: redraw,
-		wake: make(chan struct{}, 1), jobWake: make(chan struct{}, 1), scanWake: make(chan struct{}, 1)}
-	if e.set.cur.host != "" {
-		e.phase = phaseOpening
-		if e.set.cur.code == "" {
-			e.phase = phaseCode
-		}
+func (h *hub) newEngine(t target, trial func(error)) *engine {
+	e := &engine{hub: h, t: t, phase: phaseOpening, trial: trial, wanted: trial != nil,
+		wake: make(chan struct{}, 1), jobWake: make(chan struct{}, 1)}
+	e.life, e.end = context.WithCancel(context.Background())
+	if t.code == "" {
+		e.phase = phaseCode
 	}
+	go e.run()
+	go e.followJob()
 	return e
 }
 
-func (e *engine) start() {
-	e.wanted = true
-	go e.run()
-	go e.followJob()
-	go e.search()
-}
-
 type view struct {
-	phase    phase
-	tries    int
-	pic      *picture
-	picAt    time.Time
-	job      job
-	set      settings
-	setup    bool // show the setup screen
-	choosing bool // ...with a saved printer to go back to
-	trying   bool
-	failed   error
-	scanned  bool
-	list     []choice
-}
-
-type choice struct {
-	target
-	current, known bool
+	phase phase
+	tries int
+	pic   *picture
+	picAt time.Time
+	job   job
+	t     target
 }
 
 func (e *engine) view() view {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	drawn.Store(e.pic)
-	v := view{phase: e.phase, tries: e.tries, pic: e.pic, picAt: e.picAt, job: e.job, set: e.set,
-		choosing: e.choosing, trying: e.trial != nil, failed: e.failed, scanned: e.scanned}
-	v.setup = e.choosing || e.phase == phaseNone || e.phase == phaseCode
-	if v.setup {
-		add := func(t target) {
-			if !slices.ContainsFunc(v.list, func(c choice) bool { return c.same(t) }) {
-				_, known := e.set.known(t)
-				v.list = append(v.list, choice{t, t.same(e.set.cur), known})
-			}
-		}
-		if e.set.cur.host != "" {
-			add(e.set.cur)
-		}
-		if e.phase != phaseCode || e.choosing {
-			for _, p := range e.found {
-				add(target{host: p.ip, serial: p.serial})
-			}
-		}
-	}
-	return v
+	e.ring.drawn.Store(e.pic)
+	return view{phase: e.phase, tries: e.tries, pic: e.pic, picAt: e.picAt, job: e.job, t: e.t}
+}
+
+func (e *engine) target() target {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.t
 }
 
 func (e *engine) change(f func()) {
 	e.mu.Lock()
 	f()
 	e.mu.Unlock()
-	e.redraw()
-}
-
-// live takes a new picture. Call with the lock held.
-func (e *engine) live(p *picture) {
-	latest.Store(p)
-	e.pic, e.picAt, e.phase, e.tries = p, time.Now(), phaseLive, 0
+	e.hub.redraw(e)
 }
 
 func poke(ch chan struct{}) {
@@ -134,6 +96,12 @@ func poke(ch chan struct{}) {
 	case ch <- struct{}{}:
 	default:
 	}
+}
+
+// live takes a new picture. Call with the lock held.
+func (e *engine) live(p *picture) {
+	e.ring.latest.Store(p)
+	e.pic, e.picAt, e.phase, e.tries = p, time.Now(), phaseLive, 0
 }
 
 // nudge drops the current connections and lets the loops look at things afresh.
@@ -150,74 +118,26 @@ func (e *engine) nudge() {
 	poke(e.jobWake)
 }
 
-// choose opens the printer screen. The saved printer stays saved, and its
-// picture keeps running behind.
-func (e *engine) choose() {
-	e.change(func() { e.choosing, e.failed, e.found, e.scanned = true, nil, nil, false })
-	poke(e.scanWake)
+func (e *engine) stop() {
+	e.end()
+	poke(e.wake)
+	poke(e.jobWake)
 }
 
-// back closes that screen and changes nothing.
-func (e *engine) back() {
+// watchedBy is told how many widgets on screen show this camera. It is held
+// only while someone looks, or, if asked, while printing.
+func (e *engine) watchedBy(eyes int, keep bool) {
 	e.mu.Lock()
-	trying := e.trial != nil
-	e.choosing, e.trial, e.failed = false, nil, nil
-	e.mu.Unlock()
-	if trying {
-		e.nudge()
-	}
-	e.redraw()
-}
-
-// use tries a printer. An empty code means the one saved for it.
-func (e *engine) use(t target) {
-	e.mu.Lock()
-	if k, ok := e.set.known(t); ok {
-		if t.serial == "" {
-			t.serial = k.serial
-		}
-		if t.code == "" {
-			t.code = k.code
-		}
-		if e.choosing && k.code == t.code && t.same(e.set.cur) && t.host == e.set.cur.host {
-			e.mu.Unlock()
-			e.back() // that's the one already showing
-			return
-		}
-	}
-	e.failed = nil
-	if e.set.cur.host == "" { // nothing saved that could be lost
-		e.set.switchTo(t)
-		e.phase, e.tries = phaseOpening, 0
-		e.set.save()
-	} else {
-		e.trial = &t
-	}
-	e.mu.Unlock()
-	e.nudge()
-	e.redraw()
-}
-
-// want: the camera is held only while someone looks, or, if asked, while printing.
-// Call with the lock held.
-func (e *engine) want() bool {
-	return e.trial != nil || !e.hidden ||
-		e.set.KeepAlive && e.job.printing() && time.Since(e.job.at) < 5*time.Minute
-}
-
-// glance is told twice a second whether the window can be seen.
-func (e *engine) glance(hidden bool) {
-	e.mu.Lock()
-	e.hidden = hidden
-	unseen.Store(hidden)
-	now := e.want()
+	e.eyes = eyes
+	e.ring.unseen.Store(eyes == 0)
+	now := eyes > 0 || e.trial != nil || keep && e.job.printing() && time.Since(e.job.at) < 5*time.Minute
 	turned := now != e.wanted
 	e.wanted = now
 	cancel := e.cancel
 	e.mu.Unlock()
 	if turned {
 		if !now {
-			log.Print("hidden, camera released")
+			log.Print("nobody watching, camera released")
 		}
 		if cancel != nil {
 			cancel()
@@ -226,79 +146,16 @@ func (e *engine) glance(hidden bool) {
 	}
 }
 
-func (e *engine) option(f func(*settings)) {
-	e.change(func() {
-		f(&e.set)
-		e.set.save()
-	})
-}
-
-// keep saves the window's place if it changed.
-func (e *engine) keep(place []int, max bool) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if slices.Equal(place, e.set.Place) && max == e.set.Max {
-		return
-	}
-	e.set.Place, e.set.Max = place, max
-	e.set.save()
-}
-
-func (e *engine) busyWithPrinter() bool {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.set.cur.host != ""
-}
-
-func (e *engine) knows(t target) (target, bool) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.set.known(t)
-}
-
-// search looks for printers while the setup screen needs them.
-func (e *engine) search() {
-	for {
-		e.mu.Lock()
-		looking := e.choosing || e.phase == phaseNone
-		var skip string
-		if e.set.cur.host != "" {
-			skip = e.set.cur.host // on the list anyway; leave its camera in peace
-		}
-		e.mu.Unlock()
-		if !looking {
-			wait(e.scanWake, time.Hour)
-			continue
-		}
-		hosts := slices.DeleteFunc(localHosts(), func(h string) bool { return h == skip })
-		list := scan(context.Background(), hosts)
-		e.change(func() {
-			e.scanned = true
-			if len(list) > 0 {
-				e.found = list
-			}
-		})
-		if len(list) > 0 {
-			wait(e.scanWake, time.Hour) // found, leave the network alone
-		} else {
-			wait(e.scanWake, 5*time.Second)
-		}
-	}
-}
-
 func (e *engine) run() {
-	for {
-		ctx, cancel := context.WithCancel(context.Background())
+	for e.life.Err() == nil {
+		ctx, cancel := context.WithCancel(e.life)
 		e.mu.Lock()
 		e.cancel = cancel
-		t, trial, idle := e.set.cur, e.trial, !e.want()
+		t, idle := e.t, !e.wanted
 		e.mu.Unlock()
-		switch {
-		case trial != nil:
-			e.try(ctx, trial)
-		case idle || t.host == "" || t.code == "":
+		if idle || t.code == "" {
 			wait(e.wake, time.Hour)
-		default:
+		} else {
 			e.look(ctx, t)
 		}
 		cancel()
@@ -306,93 +163,59 @@ func (e *engine) run() {
 }
 
 // watchSafely turns a crash inside the picture code into one more reconnect.
-func watchSafely(ctx context.Context, t target, show func(*picture)) (err error) {
+func (e *engine) watchSafely(ctx context.Context, t target, show func(*picture)) (err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			log.Printf("%v\n%s", p, debug.Stack())
 			err = fmt.Errorf("internal error: %v", p)
 		}
 	}()
-	return watch(ctx, t.host, t.code, show)
-}
-
-// try opens a new printer. Only its first picture makes it the saved one.
-func (e *engine) try(ctx context.Context, t *target) {
-	log.Printf("trying %s", t.host)
-	if t.serial == "" {
-		_, t.serial = bambuPort(ctx, t.host, "8883")
-	}
-	won := false
-	err := watchSafely(ctx, *t, func(p *picture) {
-		if p == nil {
-			return
-		}
-		e.change(func() {
-			if !won {
-				if e.trial != t {
-					return // cancelled meanwhile
-				}
-				won = true
-				log.Printf("switched to %s, %dx%d", t.host, p.img.Rect.Dx(), p.img.Rect.Dy())
-				if !e.set.cur.same(*t) {
-					e.job = job{}
-				}
-				e.set.switchTo(*t)
-				e.trial, e.choosing, e.failed = nil, false, nil
-				e.set.save()
-				if e.jobCancel != nil {
-					e.jobCancel()
-				}
-				poke(e.jobWake)
-			}
-			e.live(p)
-		})
-	})
-	if ctx.Err() != nil {
-		return
-	}
-	log.Print("stopped: ", t.hide(err))
-	e.change(func() {
-		if won {
-			e.phase = phaseLost
-		} else if e.trial == t {
-			e.trial, e.failed = nil, err // the saved printer takes over again
-		}
-	})
+	return watch(ctx, t.host, t.code, &e.ring, show)
 }
 
 func (e *engine) look(ctx context.Context, t target) {
 	log.Printf("connecting to %s", t.host)
 	if t.serial == "" { // typed address: learn who it is, to find it again if it moves
 		if _, t.serial = bambuPort(ctx, t.host, "8883"); t.serial != "" {
-			e.change(func() {
-				if e.set.cur.host == t.host {
-					e.set.cur.serial = t.serial
-					e.set.save()
-				}
-			})
+			e.change(func() { e.t.serial = t.serial })
+			e.hub.learnt(e, t)
 			poke(e.jobWake)
 		}
 	}
 	first := true
-	err := watchSafely(ctx, t, func(p *picture) {
+	err := e.watchSafely(ctx, t, func(p *picture) {
 		if p == nil { // decoded, but nobody is looking
 			e.mu.Lock()
 			e.picAt = time.Now()
 			e.mu.Unlock()
 			return
 		}
+		var tell func(error)
+		e.change(func() {
+			e.live(p)
+			tell, e.trial = e.trial, nil
+		})
 		if first {
 			log.Printf("live, %dx%d", p.img.Rect.Dx(), p.img.Rect.Dy())
 			first = false
 			poke(e.jobWake) // the status feed may be waiting out a long pause
 		}
-		e.change(func() { e.live(p) })
+		if tell != nil {
+			tell(nil)
+		}
 	})
 	if ctx.Err() != nil {
 		return // our own doing
 	}
 	log.Print("stopped: ", t.hide(err))
+	e.mu.Lock()
+	tell := e.trial
+	e.trial = nil
+	e.mu.Unlock()
+	if tell != nil { // a new printer that didn't work out
+		tell(err)
+		return
+	}
 	var pause time.Duration
 	e.change(func() {
 		e.tries++
@@ -420,12 +243,9 @@ func (e *engine) look(ctx context.Context, t target) {
 		for _, p := range findPrinters(ctx) {
 			if p.serial == t.serial && p.ip != t.host && ctx.Err() == nil {
 				log.Printf("printer moved to %s", p.ip)
-				e.change(func() {
-					if e.set.cur.same(t) {
-						e.set.cur.host = p.ip
-						e.set.save()
-					}
-				})
+				t.host = p.ip
+				e.change(func() { e.t.host = p.ip })
+				e.hub.learnt(e, t)
 				poke(e.jobWake)
 				return
 			}

@@ -10,12 +10,13 @@ import (
 
 // Development build only: pictures come from an ffmpeg process.
 type decoder struct {
-	in  io.WriteCloser
-	cmd *exec.Cmd
-	ch  chan *picture
+	ring *reel
+	in   io.WriteCloser
+	cmd  *exec.Cmd
+	ch   chan *picture
 }
 
-func newDecoder(width, height int, full bool) (*decoder, error) {
+func newDecoder(ring *reel, width, height int, full bool) (*decoder, error) {
 	cmd := exec.Command("ffmpeg", "-loglevel", "error", "-probesize", "32", "-flags", "low_delay", "-f", "h264", "-i", "-",
 		"-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "nv12", "-s", strconv.Itoa(width)+"x"+strconv.Itoa(height), "-")
 	in, _ := cmd.StdinPipe()
@@ -23,7 +24,7 @@ func newDecoder(width, height int, full bool) (*decoder, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	d := &decoder{in: in, cmd: cmd, ch: make(chan *picture, 8)}
+	d := &decoder{ring: ring, in: in, cmd: cmd, ch: make(chan *picture, 8)}
 	go func() {
 		defer close(d.ch)
 		buf := make([]byte, width*height*3/2)
@@ -31,7 +32,7 @@ func newDecoder(width, height int, full bool) (*decoder, error) {
 			if _, err := io.ReadFull(out, buf); err != nil {
 				return
 			}
-			pic := takePicture(width, height)
+			pic := d.ring.take(width, height)
 			nv12ToRGBA(pic.img, buf[:width*height], buf[width*height:], width, width, full)
 			select {
 			case d.ch <- pic:
@@ -52,7 +53,7 @@ func (d *decoder) decode(avcc []byte, out func(*picture)) error {
 			if !ok {
 				return io.EOF
 			}
-			if unseen.Load() {
+			if d.ring.unseen.Load() {
 				p = nil
 			}
 			out(p)

@@ -20,9 +20,10 @@ const (
 
 	wmTray   = 0x8001 // from the icon
 	wmUpdate = 0x8002 // from us: tip or notification waiting
+	wmMenu   = 0x8004 // from a widget: show the menu here
 	wmShow   = 0x8003 // from a second Porthole: come to the front
 
-	menuOpen, menuAlerts, menuKeep, menuQuit = 1, 2, 3, 4
+	menuOpen, menuAlerts, menuKeep, menuQuit, menuAdd = 1, 2, 3, 4, 5
 )
 
 var (
@@ -83,10 +84,9 @@ type winMsg struct {
 }
 
 type trayHooks struct {
-	open, toggle, quit func()
-	options            func() (alerts, keep bool)
-	flip               func(id int)
-	leaving            func()
+	open, toggle, add, quit func()
+	options                 func() (alerts, keep bool)
+	flip                    func(id int)
 }
 
 type tray struct {
@@ -164,6 +164,9 @@ func (t *tray) proc(hwnd, msg, wp, lp uintptr) uintptr {
 		for _, a := range list {
 			t.balloon(a)
 		}
+		return 0
+	case wmMenu:
+		t.menu(hwnd)
 		return 0
 	case wmShow:
 		t.hooks.open()
@@ -282,6 +285,7 @@ func (t *tray) menu(hwnd uintptr) {
 		procAppendMenu.Call(m, 0x800, 0, 0)
 	}
 	add(menuOpen, "Open Porthole\tCtrl+Alt+P", 0)
+	add(menuAdd, "Add a widget…", 0)
 	add(menuAlerts, "Print alerts", tick(alerts))
 	add(menuKeep, "Camera on while printing", tick(keep))
 	procAppendMenu.Call(m, 0x800, 0, 0)
@@ -294,10 +298,12 @@ func (t *tray) menu(hwnd uintptr) {
 	switch id {
 	case menuOpen:
 		t.hooks.open()
+	case menuAdd:
+		t.hooks.add()
 	case menuAlerts, menuKeep:
 		t.hooks.flip(int(id))
 	case menuQuit:
-		t.hooks.quit()
+		go t.hooks.quit()
 	}
 }
 
@@ -314,3 +320,10 @@ func callOther() bool {
 }
 
 func crashLog(f *os.File) { windows.SetStdHandle(windows.STD_ERROR_HANDLE, windows.Handle(f.Fd())) }
+
+func (t *tray) askMenu() {
+	t.mu.Lock()
+	h := t.hwnd
+	t.mu.Unlock()
+	procPostMessage.Call(h, wmMenu, 0, 0)
+}

@@ -1,17 +1,15 @@
 package main
 
 import (
-	"bytes"
-	_ "embed"
+	"embed"
 	"errors"
 	"image"
-	_ "image/png"
 	"log"
 	"math"
+	"sync"
 	"sync/atomic"
 	"time"
 
-	"gioui.org/app"
 	"gioui.org/f32"
 	"gioui.org/font"
 	"gioui.org/font/opentype"
@@ -23,323 +21,544 @@ import (
 	"gioui.org/op/clip"
 	"gioui.org/op/paint"
 	"gioui.org/text"
+	"gioui.org/unit"
 	"gioui.org/widget"
 	"gioui.org/widget/material"
-	"golang.org/x/exp/shiny/materialdesign/icons"
 )
 
-//go:embed assets/Inter-Regular.otf
-var interRegular []byte
-
-//go:embed assets/Inter-SemiBold.otf
-var interSemiBold []byte
-
-//go:embed assets/mark.png
-var markPNG []byte
+//go:embed assets/*.otf
+var fontFiles embed.FS
 
 const maxZoom = 8
 
+type sheet int
+
+// A sheet is a card that takes the place of the print's own.
+const (
+	sheetNone sheet = iota
+	sheetSettings
+	sheetSetup
+	sheetAdd
+)
+
+// ui is one widget on the screen and everything it remembers between frames.
 type ui struct {
-	win    *app.Window
-	th     *material.Theme
-	eng    *engine
+	hub    *hub
 	native nativeWindow
+	th     *material.Theme
+	tile   tile // guarded by hub.mu
+	eng    atomic.Pointer[engine]
 	asked  atomic.Bool
-	leave  atomic.Bool // quitting for real, not just closing the window
 
-	mark, ambient, soft paint.ImageOp
-	softOK              bool
-	shown               *picture
-	shownOp             paint.ImageOp
-	scale               float32   // picture to window
-	off                 f32.Point // where its top left corner lands
+	// The glass
+	panes               map[string]*pane
+	icons               map[iconKey]paint.ImageOp
+	eases               map[any]*easing
+	origin              image.Point // the window's corner on the desktop
+	desk                desk
+	deskSoft, deskSharp scene
+	deskTurn            int
+	mark                paint.ImageOp
 
-	zoom     float32
-	pan      f32.Point // from the middle, in window pixels
-	last     f32.Point
-	dragging bool
-	click    time.Time
-	clickAt  f32.Point
+	// The camera
+	shown           *picture
+	shownOp         paint.ImageOp
+	shownK          int
+	small           [2]*image.RGBA
+	turn            int
+	softPic, midPic *image.RGBA
+	camSoft, camMid scene
+	camRect         image.Rectangle
+	camShown        bool
+	glowTick        int
+	lightTurn       int // counts what the glass on the picture sees
+	lightAge        int
+	glowAt          time.Time
+	scale           float32   // picture to window
+	off             f32.Point // where its top left corner lands
+	ratio           float32
 
-	area, paneTag int // pointer tags
+	zoom      float32
+	pan       f32.Point // from the middle, in window pixels
+	press     f32.Point
+	last      f32.Point
+	dragging  bool
+	moving    bool
+	click     time.Time
+	clickAt   f32.Point
+	full      bool
+	fullCards bool
+
+	area, cardTag int // pointer tags
 	moved         time.Time
-	mode          app.WindowMode
-	ratio         float32
-	onTop         bool
-	eases         map[any]*easing
-	settings      bool // the settings pane is open
+	inside        bool
+	measuring     bool
+	still         bool // no entrances, for pictures of it
+	tick          int
+	restH         int // what the other cards take, for resizing
 
-	code, addr                                      widget.Editor
-	watchBtn, cancelBtn, manualBtn, otherBtn        widget.Clickable
-	topKey, fitKey, shapeKey, infoKey, fullKey      widget.Clickable
-	inKey, outKey, gearKey, resetKey                widget.Clickable
-	alertsRow, keepRow, changeRow, quitRow, doneBtn widget.Clickable
-	retryBtn, helpChangeBtn                         widget.Clickable
-	picks                                           []widget.Clickable
-	picked                                          target
-	manual, focused, wasSetup, refused              bool
-	hint                                            string
-	infoList, setList                               widget.List
-	liveCtx                                         layout.Context
+	open      sheet
+	wantAdd   atomic.Bool
+	forNew    bool // the setup card was opened from "Add a widget"
+	seeking   bool
+	newTile   tile
+	trying    *attempt
+	outcome   chan outcome
+	failed    error
+	hint      string
+	picked    target
+	manual    bool
+	focused   bool
+	refused   bool
+	firstLook time.Time
+
+	code, addr                                                      widget.Editor
+	watchBtn, cancelBtn, manualBtn, otherBtn                        widget.Clickable
+	topKey, fitKey, shapeKey, infoKey, fullKey, popKey              widget.Clickable
+	inKey, outKey, gearKey, resetKey, minKey, closeKey              widget.Clickable
+	alertsRow, keepRow, topRow, changeRow, addRow, quitRow, doneBtn widget.Clickable
+	removeRow, retryBtn, helpChangeBtn                              widget.Clickable
+	addBtn, addCancel, camRow, blindRow, newPrinterRow              widget.Clickable
+	sizes, looks                                                    [3]widget.Clickable
+	picks                                                           []widget.Clickable
 }
 
-var ic = map[string]*widget.Icon{}
-
-func loadIcon(name string, data []byte) {
-	i, err := widget.NewIcon(data)
-	if err != nil {
-		log.Fatal(name, err)
-	}
-	ic[name] = i
+type outcome struct {
+	a   *attempt
+	t   target
+	err error
 }
 
-func newUI() *ui {
-	u := &ui{win: new(app.Window), zoom: 1, eases: map[any]*easing{}}
-	u.eng = newEngine(func() {
-		// One request at a time: on a slow PC pictures are skipped, never queued up.
-		if !u.asked.Swap(true) {
-			u.win.Invalidate()
-		}
-	})
-	u.onTop = u.eng.set.OnTop
-	u.win.Option(app.Title(appName), app.Size(960, 720), app.MinSize(360, 300))
-
-	var faces []font.FontFace
+var faces = sync.OnceValue(func() (out []font.FontFace) {
 	for _, f := range []struct {
-		data   []byte
-		weight font.Weight
-	}{{interRegular, font.Normal}, {interSemiBold, font.SemiBold}} {
-		face, err := opentype.Parse(f.data)
+		file, face string
+		weight     font.Weight
+	}{{"Inter-Regular", "Inter", font.Normal}, {"Inter-Medium", "Inter", font.Medium}, {"Inter-SemiBold", "Inter", font.SemiBold},
+		{"InterDisplay-Medium", "Display", font.Medium}, {"InterDisplay-SemiBold", "Display", font.SemiBold}} {
+		data, err := fontFiles.ReadFile("assets/" + f.file + ".otf")
 		if err != nil {
 			log.Fatal(err)
 		}
-		faces = append(faces, font.FontFace{Font: font.Font{Typeface: "Inter", Weight: f.weight}, Face: face})
+		face, err := opentype.Parse(data)
+		if err != nil {
+			log.Fatal(err)
+		}
+		out = append(out, font.FontFace{Font: font.Font{Typeface: font.Typeface(f.face), Weight: f.weight}, Face: face})
 	}
-	u.th = material.NewTheme()
-	u.th.Shaper = text.NewShaper(text.NoSystemFonts(), text.WithCollection(faces))
-	u.th.Face = "Inter"
-	u.th.Palette = material.Palette{Bg: night, Fg: paper, ContrastBg: leaf, ContrastFg: paper}
+	return out
+})
 
-	img, _, err := image.Decode(bytes.NewReader(markPNG))
-	if err != nil {
-		log.Fatal(err)
-	}
-	u.mark = paint.NewImageOp(img)
-	u.ambient = paint.NewImageOp(ambient())
-	u.ambient.Filter = paint.FilterLinear
-	for n, d := range map[string][]byte{
-		"top": icons.ActionFlipToFront, "fit": icons.MapsZoomOutMap, "shape": icons.ActionAspectRatio,
-		"info": icons.ActionDashboard, "full": icons.NavigationFullscreen, "unfull": icons.NavigationFullscreenExit,
-		"in": icons.ActionZoomIn, "out": icons.ActionZoomOut, "gear": icons.ActionSettings, "clock": icons.ActionSchedule,
-		"flame": icons.SocialWhatsHot, "warn": icons.AlertWarning, "check": icons.NavigationCheck,
-	} {
-		loadIcon(n, d)
-	}
+func newUI(h *hub, t tile) *ui {
+	u := &ui{hub: h, tile: t, zoom: 1, ratio: 4. / 3, outcome: make(chan outcome, 4),
+		panes: map[string]*pane{}, icons: map[iconKey]paint.ImageOp{}, eases: map[any]*easing{}}
+	u.th = material.NewTheme()
+	u.th.Shaper = text.NewShaper(text.NoSystemFonts(), text.WithCollection(faces()))
+	u.th.Face = "Inter"
+	u.th.Palette = material.Palette{Bg: ink, Fg: paper, ContrastBg: leaf, ContrastFg: ink}
+	u.mark = paint.NewImageOp(emblem(256))
 	u.code = widget.Editor{SingleLine: true, Submit: true, MaxLen: 32}
 	u.addr = widget.Editor{SingleLine: true, Submit: true, MaxLen: 64}
-	u.infoList.Axis, u.setList.Axis = layout.Vertical, layout.Vertical
 	return u
 }
 
-func (u *ui) loop() error {
-	set := u.eng.set
-	u.eng.tray.start(trayHooks{
-		open:   u.native.show,
-		toggle: u.native.toggle,
-		quit:   u.quit,
-		leaving: func() {
-			u.leave.Store(true)
-			u.eng.glance(true)
-		},
-		options: func() (bool, bool) {
-			u.eng.mu.Lock()
-			defer u.eng.mu.Unlock()
-			return !u.eng.set.AlertsOff, u.eng.set.KeepAlive
-		},
-		flip: func(id int) {
-			if id == menuAlerts {
-				u.eng.option(func(s *settings) { s.AlertsOff = !s.AlertsOff })
-			} else {
-				u.eng.option(func(s *settings) { s.KeepAlive = !s.KeepAlive })
-			}
-		},
-	})
-	u.eng.start()
-	go u.lookOut()
-
-	var ops op.Ops
-	for {
-		switch e := u.win.Event().(type) {
-		case app.ViewEvent:
-			u.native.attach(e, set.Place, set.Max, set.OnTop)
-		case app.ConfigEvent:
-			if u.mode == app.Fullscreen && e.Config.Mode == app.Windowed {
-				u.native.resettle()
-				go u.native.setOnTop(u.onTop)
-			}
-			u.mode = e.Config.Mode
-		case *app.ClosingEvent:
-			// With a printer to follow, closing only hides the window: the tray
-			// icon stays, and so do alerts. Quit is in the tray and in Settings.
-			if !u.leave.Load() && u.eng.busyWithPrinter() && u.native.canHide() {
-				e.Abort()
-				go u.stepAside()
-			}
-		case app.DestroyEvent:
-			u.eng.tray.stop()
-			if !u.leave.Swap(true) {
-				u.eng.glance(true)
-				time.Sleep(150 * time.Millisecond)
-			}
-			return e.Err
-		case app.FrameEvent:
-			gtx := app.NewContext(&ops, e)
-			u.frame(gtx)
-			e.Frame(gtx.Ops)
-		}
+// ask wants a new frame. One at a time: on a slow PC pictures are skipped,
+// never queued up.
+func (u *ui) ask() {
+	if !u.asked.Swap(true) {
+		u.native.invalidate()
 	}
 }
 
-// lookOut notes twice a second whether the window can be seen and where it is.
-func (u *ui) lookOut() {
-	var before []int
-	for range time.Tick(500 * time.Millisecond) {
-		if hidden := u.native.hidden(); !u.leave.Load() {
-			u.eng.glance(hidden)
-		}
-		if at, max, ok := u.native.place(); ok {
-			if before != nil && equal(before, at) { // settled, not mid-drag
-				u.eng.keep(at, max)
+func (u *ui) config() tile {
+	u.hub.mu.Lock()
+	defer u.hub.mu.Unlock()
+	return u.tile
+}
+
+// width is how wide the cards are now. Settings and the like need more room
+// than the smallest widgets have.
+func (u *ui) width() int {
+	w := u.config().Width
+	if u.open != sheetNone || u.seeking {
+		w = max(w, 380)
+	}
+	return w
+}
+
+func (u *ui) configure(f func(*tile)) { u.hub.option(func(*settings) { f(&u.tile) }) }
+
+// sight is all a frame needs to know.
+type sight struct {
+	view
+	tile     tile
+	set      settings
+	setup    bool // the setup card is up
+	choosing bool // for another printer, so it can be cancelled
+	trying   bool
+	list     []choice
+	scanned  bool
+	alone    bool // the only widget
+}
+
+type choice struct {
+	host, serial   string
+	current, known bool
+}
+
+func (c choice) same(t target) bool { return target{host: c.host, serial: c.serial}.same(t) }
+
+func (u *ui) sight() sight {
+	s := sight{trying: u.trying != nil}
+	e := u.eng.Load()
+	if e != nil {
+		s.view = e.view()
+	}
+	h := u.hub
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	s.tile, s.set, s.scanned, s.alone = u.tile, h.set, h.scanned, len(h.uis) < 2
+	s.set.printers = append([]target(nil), h.set.printers...)
+	s.choosing = u.open == sheetSetup && len(s.set.printers) > 0
+	s.setup = u.open == sheetSetup || e == nil || s.phase == phaseCode && u.open == sheetNone
+	if s.setup {
+		for _, p := range s.set.printers {
+			if u.forNew {
+				break // those are on the "Add a widget" card already
 			}
-			before = at
+			s.list = append(s.list, choice{host: p.host, serial: p.serial, known: true, current: e != nil && p.same(s.t) && !u.forNew})
+		}
+		for _, p := range h.found {
+			c := choice{host: p.ip, serial: p.serial}
+			dup := false
+			for i, o := range s.list {
+				if o.same(target{host: c.host, serial: c.serial}) {
+					dup, s.list[i].host = true, c.host
+				}
+			}
+			if _, known := s.set.find(target{host: c.host, serial: c.serial}); !dup && !(known && u.forNew) {
+				s.list = append(s.list, c)
+			}
 		}
 	}
+	return s
 }
 
-func equal(a, b []int) bool {
-	for i := range a {
-		if i >= len(b) || a[i] != b[i] {
-			return false
-		}
-	}
-	return len(a) == len(b)
+func (u *ui) keys() []*widget.Clickable {
+	return []*widget.Clickable{&u.topKey, &u.fitKey, &u.shapeKey, &u.infoKey, &u.fullKey, &u.popKey, &u.inKey, &u.outKey, &u.gearKey, &u.resetKey, &u.minKey, &u.closeKey}
 }
 
-func (u *ui) stepAside() {
-	u.native.hide()
-	u.eng.mu.Lock()
-	told := u.eng.set.TrayTold
-	u.eng.mu.Unlock()
-	if !told {
-		u.eng.option(func(s *settings) { s.TrayTold = true })
-		u.eng.tray.notify(alert{title: "Porthole is still here", body: trayWords})
-	}
-}
+// ---- A frame
 
-func (u *ui) quit() {
-	u.leave.Store(true)
-	u.eng.glance(true)
-	time.Sleep(150 * time.Millisecond) // let the printer hear goodbye
-	u.eng.tray.stop()
-	u.native.close()
-}
-
-func (u *ui) frame(gtx layout.Context) {
+// frame draws the widget into a window that is Constraints.Max wide and may be
+// as tall as that, and says how much of it was used.
+func (u *ui) frame(gtx layout.Context) image.Point {
 	u.asked.Store(false)
-	v := u.eng.view()
+	u.tick++
+	u.settle(gtx)
+	v := u.sight()
 	u.input(gtx, v)
-	win := gtx.Constraints.Max
+	v = u.sight() // what was pressed shows at once
+	if v.setup != u.seeking {
+		u.seeking, u.focused = v.setup, false
+		u.hub.seek(v.setup)
+	}
+	refused := errors.Is(u.failed, errCode) || v.phase == phaseCode && !v.choosing
+	if refused && !u.refused { // a refused code is marked, so typing replaces it
+		u.code.SetCaret(u.code.Len(), 0)
+	}
+	u.refused = refused
+	u.deskSoft, u.deskSharp, u.deskTurn = u.desk.behind(u.origin)
 
-	// The whole window listens for the mouse, under every pane.
-	area := clip.Rect{Max: win}.Push(gtx.Ops)
+	out := gtx.Dp(margin)
+	win := gtx.Constraints.Max
+	u.camShown = !v.tile.Blind && u.eng.Load() != nil && !(v.setup && v.phase == phaseCode)
+	if u.full && u.camShown {
+		u.camRect = image.Rectangle{Max: win}
+		u.camera(gtx, v)
+		if u.fullCards || u.open != sheetNone || v.setup || u.needHelp(v) {
+			w := min(gtx.Dp(360), win.X-2*out)
+			u.stack(gtx, v, image.Rect(win.X-w-out, out, win.X-out, win.Y-out))
+		}
+		return win
+	}
+	inner := image.Rect(out, out, win.X-out, win.Y-out)
+	y := inner.Min.Y
+	if u.camShown {
+		// The cards below are measured first, so a tall pile leaves room for itself.
+		rec := op.Record(gtx.Ops)
+		u.measuring = true
+		rest := u.stack(gtx, v, image.Rect(inner.Min.X, 0, inner.Max.X, 1<<20))
+		u.measuring = false
+		rec.Stop()
+		if rest > 0 {
+			rest += gtx.Dp(cardGap)
+		}
+		u.restH = rest
+		h := int(float32(inner.Dx())/u.ratio + .5)
+		if v.tile.Free && v.tile.Height > 0 {
+			h = gtx.Dp(unit.Dp(v.tile.Height))
+		}
+		h = max(gtx.Dp(130), min(h, inner.Dy()-rest))
+		u.camRect = image.Rect(inner.Min.X, y, inner.Max.X, y+h)
+		y = u.camRect.Max.Y + gtx.Dp(cardGap)
+	} else {
+		u.camSoft, u.camMid = u.deskSoft, u.deskSharp
+		u.shown = nil
+	}
+	u.slabShadow(gtx)
+	h := u.stack(gtx, v, image.Rect(inner.Min.X, y, inner.Max.X, 1<<20))
+	if u.camShown {
+		u.camera(gtx, v)
+		if h == 0 {
+			y -= gtx.Dp(cardGap)
+		}
+	}
+	return image.Pt(win.X, y+h+out)
+}
+
+func (u *ui) needHelp(v sight) bool {
+	return u.camShown && u.open == sheetNone && !v.setup && u.helpCard(v) != nil
+}
+
+// stack draws the cards that belong in r, from its top, and says how tall they are.
+func (u *ui) stack(gtx layout.Context, v sight, r image.Rectangle) int {
+	var one layout.Widget
+	name := ""
+	switch {
+	case v.setup:
+		one, name = u.setupCard(v), "setup"
+	case u.open == sheetSettings:
+		one, name = u.settingsCard(v), "settings"
+	case u.open == sheetAdd:
+		one, name = u.addCard(v), "add"
+	case u.camShown && u.helpCard(v) != nil:
+		one, name = u.helpCard(v), "help"
+	}
+	if one != nil {
+		return u.cards(gtx, r, []layout.Widget{one}, []string{name})
+	}
+	size := v.tile.Size
+	if u.full {
+		size = large
+	}
+	if v.tile.Blind && size == small && !u.full {
+		return u.cards(gtx, r, []layout.Widget{u.glanceCard(v)}, []string{"glance"})
+	}
+	var list []layout.Widget
+	var names []string
+	if size >= middle {
+		list, names = append(list, u.printCard(v)), append(names, "print")
+	}
+	if size == large && v.job.fresh(gtx.Now) && (len(v.job.nozzles) > 0 || len(v.job.ams) > 0) {
+		list, names = append(list, u.heatCard(v)), append(names, "heat")
+	}
+	return u.cards(gtx, r, list, names)
+}
+
+// cards lays cards out one under the other, or side by side in a wide widget.
+func (u *ui) cards(gtx layout.Context, r image.Rectangle, list []layout.Widget, names []string) int {
+	if len(list) == 0 {
+		return 0
+	}
+	pad, space := gtx.Dp(cardPad), gtx.Dp(cardGap)
+	wide := r.Dx() >= gtx.Dp(620) && !u.full
+	w := r.Dx()
+	x := r.Min.X
+	if wide {
+		w = (r.Dx() - space) / 2
+		if len(list) == 1 {
+			w = min(r.Dx(), gtx.Dp(460))
+			x += (r.Dx() - w) / 2
+		}
+	}
+	var calls []op.CallOp
+	var highs []int
+	for _, c := range list {
+		g := gtx
+		g.Constraints = layout.Constraints{Max: image.Pt(w-2*pad, 1<<20)}
+		rec := op.Record(gtx.Ops)
+		d := c(g)
+		calls = append(calls, rec.Stop())
+		highs = append(highs, d.Size.Y+2*pad)
+	}
+	if wide && len(list) == 2 {
+		highs[0] = max(highs[0], highs[1])
+		highs[1] = highs[0]
+	}
+	y, used := r.Min.Y, 0
+	for i := range list {
+		if u.measuring {
+			if used += highs[i]; i > 0 && !wide {
+				used += space
+			} else if wide {
+				used = highs[i]
+			}
+			continue
+		}
+		box := image.Rect(x, y, x+w, y+highs[i])
+		// A new card comes up from under the one above.
+		t := u.ease(gtx, "card "+names[i], 1, 340*time.Millisecond)
+		func() {
+			defer paint.PushOpacity(gtx.Ops, t).Pop()
+			defer op.Offset(image.Pt(0, -int((1-t)*float32(gtx.Dp(22))))).Push(gtx.Ops).Pop()
+			u.card(gtx, names[i], box)
+			defer op.Offset(box.Min.Add(image.Pt(pad, pad))).Push(gtx.Ops).Pop()
+			calls[i].Add(gtx.Ops)
+		}()
+		used = max(used, box.Max.Y-r.Min.Y)
+		if i == 0 && !u.camShown {
+			u.cardCorner(gtx, box)
+		}
+		if wide {
+			x += w + space
+		} else {
+			y = box.Max.Y + space
+		}
+	}
+	if u.measuring {
+		return used
+	}
+	for id, e := range u.eases { // cards that left will come in again
+		if s, ok := id.(string); ok && len(s) > 5 && s[:5] == "card " && e.used != u.tick {
+			delete(u.eases, id)
+		}
+	}
+	return used
+}
+
+// ---- The camera card
+
+func (u *ui) slabShadow(gtx layout.Context) {
+	if u.camShown {
+		u.slab(gtx, u.camRect)
+	}
+}
+
+func (u *ui) camera(gtx layout.Context, v sight) {
+	r := u.camRect
+	stale := gtx.Now.Sub(v.picAt)
+	rad := gtx.Dp(cardRad)
+	if u.full {
+		rad = 0
+	}
+	in := clip.UniformRRect(r, rad).Push(gtx.Ops)
 	event.Op(gtx.Ops, &u.area)
 	if u.zoom > 1 {
 		pointer.CursorGrab.Add(gtx.Ops)
 	}
-	area.Pop()
-
-	if v.setup != u.wasSetup {
-		u.wasSetup, u.focused, u.moved = v.setup, false, gtx.Now
-		u.hint, u.settings, u.setList.Position = "", false, layout.Position{}
-		if !v.setup {
-			u.code.SetText("")
-		}
-	}
-	// A refused code is marked, so typing replaces it.
-	refused := errors.Is(v.failed, errCode) || v.phase == phaseCode && !v.choosing
-	if refused && !u.refused {
-		u.code.SetCaret(u.code.Len(), 0)
-	}
-	u.refused = refused
-	stale := gtx.Now.Sub(v.picAt)
 	if v.pic != nil {
-		u.prepare(v.pic, win, v.set.Fill)
-		u.video(gtx, v.phase == phaseLive && stale < picFresh, v.setup || u.settings)
+		u.prepare(gtx, v)
+		paint.Fill(gtx.Ops, rgba{0x08, 0x0A, 0x0D, 0xFF})
+		if v.tile.Fill || !v.tile.Free && !u.full { // nothing shows around it
+		} else {
+			u.haze(gtx, r)
+		}
+		drawImage(gtx.Ops, u.shownOp, f32.Pt(u.scale*float32(u.shownK), u.scale*float32(u.shownK)), u.off)
+		live := v.phase == phaseLive && stale < picFresh
+		if veil := u.ease(gtx, "veil", 1-on(live), 300*time.Millisecond); veil > 0 {
+			paint.Fill(gtx.Ops, rgba{0x08, 0x0B, 0x0E, uint8(0x9C * veil)})
+		}
 		if v.phase == phaseLive {
 			gtx.Execute(op.InvalidateCmd{At: gtx.Now.Add(time.Second)}) // to notice if pictures stop
 		}
 	} else {
 		u.shown = nil
-		u.room(gtx.Ops, win)
-	}
-	if v.setup {
-		u.setup(gtx, v)
-		return
-	}
-	u.head(gtx, v, stale)
-	switch {
-	case u.settings:
-		u.options(gtx, v)
-	case v.phase == phaseLive || v.phase == phaseOpening:
-	default:
-		u.help(gtx, v)
-	}
-	if v.set.Details && !u.settings && (v.phase == phaseLive || v.pic != nil && win.X > gtx.Dp(820)) {
-		u.details(gtx, v)
-	}
-	if !u.settings {
-		if v.pic == nil {
-			u.moved = gtx.Now // nothing to cover, so the way to Settings stays in sight
+		phase := float64(gtx.Now.UnixMilli()%600000) / 2600
+		u.softPic = aurora(48, 36, phase)
+		u.midPic = u.softPic
+		u.lightTurn++
+		u.camSoft, u.camMid = place(u.softPic, r), place(u.midPic, r)
+		if gtx.Now.Sub(u.glowAt) > 200*time.Millisecond {
+			u.glowTick, u.glowAt = u.glowTick+1, gtx.Now
 		}
-		u.dock(gtx, v)
+		img := paint.NewImageOp(u.softPic)
+		img.Filter = paint.FilterLinear
+		drawImage(gtx.Ops, img, f32.Pt(float32(r.Dx())/48, float32(r.Dy())/36), pt(r.Min))
+		if v.phase == phaseOpening || v.phase == phaseLost {
+			gtx.Execute(op.InvalidateCmd{At: gtx.Now.Add(66 * time.Millisecond)})
+		}
+		u.waiting(gtx, v)
 	}
+	in.Pop()
+	if !u.full {
+		u.slabEdge(gtx, r)
+	}
+	u.badge(gtx, v, stale)
+	u.tools(gtx, v)
+	u.corner(gtx)
+}
+
+// haze fills the room around a fitted picture with a blur of it.
+func (u *ui) haze(gtx layout.Context, r image.Rectangle) {
+	img := paint.NewImageOp(u.softPic)
+	img.Filter = paint.FilterLinear
+	s := u.softPic.Rect.Size()
+	drawImage(gtx.Ops, img, f32.Pt(float32(r.Dx())/float32(s.X), float32(r.Dy())/float32(s.Y)), pt(r.Min))
+	paint.Fill(gtx.Ops, rgba{0x06, 0x08, 0x0A, 0x90})
 }
 
 // prepare works out where the picture goes: fitted or filling, zoomed, panned.
-func (u *ui) prepare(p *picture, win image.Point, fill bool) {
-	if p != u.shown {
-		u.shown = p
-		u.shownOp = paint.NewImageOp(p.img)
-		u.shownOp.Filter = paint.FilterLinear
-		u.soft = paint.NewImageOp(soften(p.img))
-		u.soft.Filter = paint.FilterLinear
-		u.softOK = true
-	}
+func (u *ui) prepare(gtx layout.Context, v sight) {
+	p, r := v.pic, u.camRect
 	in := p.img.Rect.Size()
-	if r := float32(in.X) / float32(in.Y); r != u.ratio {
-		u.ratio = r
-		u.shape()
+	if in.X > 0 && in.Y > 0 {
+		if n := float32(in.X) / float32(in.Y); n != u.ratio {
+			u.ratio = n
+			gtx.Execute(op.InvalidateCmd{})
+		}
 	}
-	kx, ky := float32(win.X)/float32(in.X), float32(win.Y)/float32(in.Y)
+	w, h := float32(r.Dx()), float32(r.Dy())
+	kx, ky := w/float32(in.X), h/float32(in.Y)
 	base := min(kx, ky)
-	if fill {
+	if v.tile.Fill || !v.tile.Free && !u.full {
 		base = max(kx, ky)
 	}
 	u.scale = base * u.zoom
-	w, h := float32(in.X)*u.scale, float32(in.Y)*u.scale
+	pw, ph := float32(in.X)*u.scale, float32(in.Y)*u.scale
 	limit := func(v, over float32) float32 {
 		over = max(0, over/2)
 		return max(-over, min(over, v))
 	}
-	u.pan = f32.Pt(limit(u.pan.X, w-float32(win.X)), limit(u.pan.Y, h-float32(win.Y)))
-	u.off = f32.Pt((float32(win.X)-w)/2+u.pan.X, (float32(win.Y)-h)/2+u.pan.Y)
+	u.pan = f32.Pt(limit(u.pan.X, pw-w), limit(u.pan.Y, ph-h))
+	u.off = f32.Pt(float32(r.Min.X)+(w-pw)/2+u.pan.X, float32(r.Min.Y)+(h-ph)/2+u.pan.Y)
+
+	// Far fewer pixels on the screen than in the picture: average them, since
+	// skipping most of them would make fine lines crawl.
+	k := max(1, min(4, int(1/u.scale+.15)))
+	if p != u.shown || k != u.shownK {
+		u.shown, u.shownK = p, k
+		img := p.img
+		if k > 1 {
+			u.turn ^= 1
+			u.small[u.turn] = average(p.img, u.small[u.turn], k)
+			img = u.small[u.turn]
+		}
+		u.shownOp = paint.NewImageOp(img)
+		u.shownOp.Filter = paint.FilterLinear
+		// What the glass sees may lag a picture or two; nobody can tell.
+		if every := u.lightEvery(); u.midPic == nil || u.midPic == u.softPic || u.lightAge >= every-1 {
+			u.midPic = shrink(img, 240, max(1, 240*in.Y/in.X), 1, 1.2)
+			u.softPic = shrink(u.midPic, 72, max(1, 72*in.Y/in.X), 3, 1.35)
+			u.lightAge = 0
+			u.lightTurn++
+		} else {
+			u.lightAge++
+		}
+		if gtx.Now.Sub(u.glowAt) > 450*time.Millisecond { // the light it casts changes slowly
+			u.glowTick, u.glowAt = u.glowTick+1, gtx.Now
+		}
+	}
+	at := image.Rect(int(u.off.X), int(u.off.Y), int(u.off.X+pw), int(u.off.Y+ph))
+	u.camSoft, u.camMid = place(u.softPic, at), place(u.midPic, at)
 }
 
 // zoomTo changes the zoom and keeps the point under the pointer where it is.
-func (u *ui) zoomTo(z float32, at f32.Point, win image.Point) {
+func (u *ui) zoomTo(z float32, at f32.Point) {
 	z = max(1, min(maxZoom, z))
-	mid := f32.Pt(float32(win.X)/2, float32(win.Y)/2)
-	d := at.Sub(mid)
+	if u.zoom*1.01 > z && z < 1.03 {
+		z = 1
+	}
+	d := at.Sub(u.camMiddle())
 	u.pan = d.Sub(d.Sub(u.pan).Mul(z / u.zoom))
 	u.zoom = z
 	if z == 1 {
@@ -347,26 +566,17 @@ func (u *ui) zoomTo(z float32, at f32.Point, win image.Point) {
 	}
 }
 
-func (u *ui) video(gtx layout.Context, live, covered bool) {
-	u.room(gtx.Ops, gtx.Constraints.Max)
-	paint.Fill(gtx.Ops, rgba{0x06, 0x08, 0x0A, 0xD8})
-	k := f32.Pt(u.scale, u.scale)
-	if covered {
-		u.behind(gtx.Ops, gtx.Constraints.Max)
-		paint.Fill(gtx.Ops, rgba{A: 0x50})
-		return
-	}
-	u.stretch(gtx.Ops, u.shownOp, k, u.off)
-	if veil := u.ease(gtx, "veil", map[bool]float32{false: 1}[live]); veil > 0 {
-		paint.Fill(gtx.Ops, rgba{0x08, 0x0B, 0x0E, uint8(0x9C * veil)})
-	}
-}
+func (u *ui) camMiddle() f32.Point { return pt(u.camRect.Min.Add(u.camRect.Max)).Mul(.5) }
 
-func (u *ui) input(gtx layout.Context, v view) {
-	win := gtx.Constraints.Max
+// ---- What the person does
+
+func (u *ui) input(gtx layout.Context, v sight) {
+	if u.wantAdd.Swap(false) {
+		u.show(sheetAdd)
+	}
 	for {
 		e, ok := gtx.Event(pointer.Filter{Target: &u.area, Kinds: pointer.Move | pointer.Press | pointer.Drag | pointer.Release |
-			pointer.Cancel | pointer.Enter | pointer.Scroll, ScrollY: pointer.ScrollRange{Min: -1e6, Max: 1e6}})
+			pointer.Cancel | pointer.Enter | pointer.Leave | pointer.Scroll, ScrollY: pointer.ScrollRange{Min: -1e6, Max: 1e6}})
 		if !ok {
 			break
 		}
@@ -375,53 +585,71 @@ func (u *ui) input(gtx layout.Context, v view) {
 			continue
 		}
 		u.moved = gtx.Now
-		if v.setup || v.pic == nil {
-			continue
-		}
 		switch p.Kind {
 		case pointer.Scroll:
-			if p.Scroll.Y != 0 {
+			if p.Scroll.Y != 0 && v.pic != nil {
 				step := max(-1.5, min(1.5, -p.Scroll.Y/80))
-				u.zoomTo(u.zoom*float32(math.Pow(1.25, float64(step))), p.Position, win)
+				u.zoomTo(u.zoom*float32(math.Pow(1.25, float64(step))), p.Position)
 			}
 		case pointer.Press:
-			if u.settings {
-				u.settings = false
-				break
-			}
 			if !p.Buttons.Contain(pointer.ButtonPrimary) {
 				break
 			}
 			d := p.Position.Sub(u.clickAt)
-			if gtx.Now.Sub(u.click) < 400*time.Millisecond && d.X*d.X+d.Y*d.Y < 100 {
+			if gtx.Now.Sub(u.click) < 400*time.Millisecond && d.X*d.X+d.Y*d.Y < 100 && v.pic != nil {
 				u.fullscreen()
 				u.click = time.Time{}
 				break
 			}
 			u.click, u.clickAt = gtx.Now, p.Position
-			u.dragging, u.last = true, p.Position
+			u.dragging, u.press, u.last = true, p.Position, p.Position
 		case pointer.Drag:
-			if u.dragging {
+			if !u.dragging {
+				break
+			}
+			d := p.Position.Sub(u.press)
+			switch {
+			case u.zoom > 1:
 				u.pan = u.pan.Add(p.Position.Sub(u.last))
 				u.last = p.Position
+			case !u.full && d.X*d.X+d.Y*d.Y > 16:
+				u.dragging, u.click = false, time.Time{}
+				u.native.drag()
 			}
 		case pointer.Release, pointer.Cancel:
 			u.dragging = false
 		}
 	}
-	for { // glass keeps its clicks, and the dock stays while the mouse is on it
-		if _, ok := gtx.Event(pointer.Filter{Target: &u.paneTag, Kinds: pointer.Press | pointer.Move | pointer.Enter}); !ok {
+	for { // a card is a handle too
+		e, ok := gtx.Event(pointer.Filter{Target: &u.cardTag, Kinds: pointer.Press | pointer.Drag | pointer.Release | pointer.Cancel | pointer.Move | pointer.Enter})
+		if !ok {
 			break
 		}
+		p, ok := e.(pointer.Event)
+		if !ok {
+			continue
+		}
 		u.moved = gtx.Now
+		switch p.Kind {
+		case pointer.Press:
+			u.moving, u.press = p.Buttons.Contain(pointer.ButtonPrimary), p.Position
+			gtx.Execute(key.FocusCmd{})
+		case pointer.Drag:
+			if d := p.Position.Sub(u.press); u.moving && !u.full && d.X*d.X+d.Y*d.Y > 16 {
+				u.moving = false
+				u.native.drag()
+			}
+		case pointer.Release, pointer.Cancel:
+			u.moving = false
+		}
 	}
+
 	filters := []event.Filter{key.Filter{Name: key.NameF11}, key.Filter{Name: key.NameEscape}}
 	if !v.setup {
-		for _, n := range []key.Name{"F", "T", "I", "L", "0", "+", "=", "-"} {
+		for _, n := range []key.Name{"F", "T", "I", "L", "N", "0", "+", "=", "-"} {
 			filters = append(filters, key.Filter{Name: n, Optional: key.ModShift})
 		}
 	}
-	mid := f32.Pt(float32(win.X)/2, float32(win.Y)/2)
 	for {
 		e, ok := gtx.Event(filters...)
 		if !ok {
@@ -436,25 +664,27 @@ func (u *ui) input(gtx layout.Context, v view) {
 			u.fullscreen()
 		case key.NameEscape:
 			switch {
-			case v.choosing:
-				u.eng.back()
-			case u.settings:
-				u.settings = false
-			case u.mode == app.Fullscreen:
+			case u.open == sheetSetup:
+				u.back()
+			case u.open != sheetNone:
+				u.show(sheetNone)
+			case u.full:
 				u.fullscreen()
 			}
 		case "T":
 			u.toggleTop()
 		case "I":
-			u.eng.option(func(s *settings) { s.Details = !s.Details })
+			u.resize()
 		case "L":
 			u.toggleFill()
+		case "N":
+			u.show(sheetAdd)
 		case "0":
-			u.zoomTo(1, mid, win)
+			u.zoomTo(1, u.camMiddle())
 		case "+", "=":
-			u.zoomTo(u.zoom*1.25, mid, win)
+			u.zoomTo(u.zoom*1.25, u.camMiddle())
 		case "-":
-			u.zoomTo(u.zoom/1.25, mid, win)
+			u.zoomTo(u.zoom/1.25, u.camMiddle())
 		}
 	}
 	did := func(b *widget.Clickable, f func()) {
@@ -464,33 +694,86 @@ func (u *ui) input(gtx layout.Context, v view) {
 		}
 	}
 	did(&u.topKey, u.toggleTop)
+	did(&u.topRow, u.toggleTop)
 	did(&u.fitKey, u.toggleFill)
 	did(&u.shapeKey, func() {
-		u.eng.option(func(s *settings) { s.LockShape = !s.LockShape })
-		u.shape()
+		h := int(float32(u.camRect.Dy())/gtx.Metric.PxPerDp + .5)
+		u.configure(func(t *tile) { t.Free, t.Height = !t.Free, h })
 	})
-	did(&u.infoKey, func() { u.eng.option(func(s *settings) { s.Details = !s.Details }) })
+	did(&u.infoKey, u.resize)
+	did(&u.popKey, u.popOut)
 	did(&u.fullKey, u.fullscreen)
-	did(&u.inKey, func() { u.zoomTo(u.zoom*1.25, mid, win) })
-	did(&u.outKey, func() { u.zoomTo(u.zoom/1.25, mid, win) })
-	did(&u.resetKey, func() { u.zoomTo(1, mid, win) })
-	did(&u.gearKey, func() { u.settings, u.setList.Position = !u.settings, layout.Position{} })
-	did(&u.doneBtn, func() { u.settings = false })
-	did(&u.alertsRow, func() { u.eng.option(func(s *settings) { s.AlertsOff = !s.AlertsOff }) })
-	did(&u.keepRow, func() { u.eng.option(func(s *settings) { s.KeepAlive = !s.KeepAlive }) })
-	did(&u.quitRow, func() { go u.quit() })
-	did(&u.retryBtn, u.eng.nudge)
-	change := func() {
-		u.code.SetText("")
-		u.addr.SetText("")
-		u.manual, u.picked, u.hint, u.settings = false, target{}, "", false
-		u.eng.choose()
+	did(&u.inKey, func() { u.zoomTo(u.zoom*1.25, u.camMiddle()) })
+	did(&u.outKey, func() { u.zoomTo(u.zoom/1.25, u.camMiddle()) })
+	did(&u.resetKey, func() { u.zoomTo(1, u.camMiddle()) })
+	did(&u.gearKey, func() {
+		if u.open == sheetSettings {
+			u.show(sheetNone)
+		} else if u.eng.Load() != nil {
+			u.show(sheetSettings)
+		}
+	})
+	did(&u.minKey, u.native.minimise)
+	did(&u.closeKey, func() {
+		if !u.native.canHide() || len(u.hub.settings().printers) == 0 {
+			go u.hub.quit()
+			return
+		}
+		u.native.hide()
+		go u.hub.stepAside()
+	})
+	did(&u.doneBtn, func() { u.show(sheetNone) })
+	did(&u.alertsRow, func() { u.hub.option(func(s *settings) { s.AlertsOff = !s.AlertsOff }) })
+	did(&u.keepRow, func() { u.hub.option(func(s *settings) { s.KeepAlive = !s.KeepAlive }) })
+	did(&u.quitRow, func() { go u.hub.quit() })
+	did(&u.addRow, func() { u.show(sheetAdd) })
+	did(&u.removeRow, func() { go u.hub.remove(u) })
+	for i := range u.sizes {
+		did(&u.sizes[i], func() { u.configure(func(t *tile) { t.Size = i }) })
+		did(&u.looks[i], func() { u.newTile.Size = i })
 	}
-	did(&u.changeRow, change)
-	did(&u.helpChangeBtn, change)
-	did(&u.otherBtn, change)
-	did(&u.cancelBtn, u.eng.back)
+	did(&u.camRow, func() { u.newTile.Blind = !u.newTile.Blind })
+	did(&u.blindRow, func() {
+		u.configure(func(t *tile) { t.Blind = !t.Blind; t.Width = max(t.Width, t.least()) })
+	})
+	did(&u.newPrinterRow, func() { u.change(true) })
+	did(&u.addCancel, func() {
+		u.show(sheetNone)
+		u.hub.tidy() // a printer that was only tried
+	})
+	did(&u.addBtn, func() {
+		t := u.newTile
+		t.Width = t.usual()
+		u.show(sheetNone)
+		u.spawn(t)
+		u.hub.tidy()
+	})
+	did(&u.retryBtn, func() {
+		if e := u.eng.Load(); e != nil {
+			e.nudge()
+		}
+	})
+	did(&u.changeRow, func() { u.change(false) })
+	did(&u.helpChangeBtn, func() { u.change(false) })
+	did(&u.otherBtn, func() { u.change(false) })
+	did(&u.cancelBtn, u.back)
 	did(&u.manualBtn, func() { u.manual, u.focused, u.hint = !u.manual, false, "" })
+	list := v.list
+	if u.open == sheetAdd {
+		list = nil
+		for _, p := range v.set.printers {
+			list = append(list, choice{host: p.host, serial: p.serial})
+		}
+	}
+	for i, c := range list {
+		if i < len(u.picks) && u.picks[i].Clicked(gtx) {
+			if t := (target{host: c.host, serial: c.serial}); u.open == sheetAdd {
+				u.newTile.Printer = t.id()
+			} else {
+				u.picked = t
+			}
+		}
+	}
 
 	goOn := u.watchBtn.Clicked(gtx)
 	for _, ed := range []*widget.Editor{&u.code, &u.addr} {
@@ -509,29 +792,104 @@ func (u *ui) input(gtx layout.Context, v view) {
 	}
 }
 
-func (u *ui) submit(v view) {
+// show puts a sheet up in place of the print's cards, or takes it down.
+func (u *ui) show(s sheet) {
+	if u.open == sheetSetup && s != sheetSetup {
+		u.hub.drop(u.trying)
+		u.trying, u.failed, u.hint = nil, nil, ""
+	}
+	if s == sheetAdd && u.open != sheetAdd {
+		u.newTile = tile{Printer: u.config().Printer, Size: middle, Blind: true}
+	}
+	u.open = s
+}
+
+// change opens the setup card for another printer: for this widget, or to put
+// in a new one.
+func (u *ui) change(forNew bool) {
+	keep := u.newTile
+	u.code.SetText("")
+	u.addr.SetText("")
+	u.show(sheetSetup)
+	u.manual, u.picked, u.hint, u.failed, u.focused, u.forNew, u.newTile = false, target{}, "", nil, false, forNew, keep
+}
+
+// back leaves the setup card, and everything is as it was.
+func (u *ui) back() {
+	keep := u.newTile
+	if u.forNew {
+		u.show(sheetAdd)
+		u.newTile = keep
+	} else {
+		u.show(sheetNone)
+	}
+	u.forNew = false
+}
+
+func (u *ui) submit(v sight) {
 	t := u.pick(v)
 	if u.manual {
 		t = target{host: trimmed(u.addr.Text())}
 	}
 	t.code = trimmed(u.code.Text())
-	_, known := u.eng.knows(t)
+	_, known := v.set.find(t)
 	switch {
 	case t.host == "" && u.manual:
 		u.hint = "Type the printer's address first."
 	case t.host == "":
 		u.hint = "Still looking for the printer."
-	case t.code == "" && (!known || !v.choosing):
+	case t.code == "" && (!known || v.phase == phaseCode && !v.choosing):
 		u.hint = "Type the access code first."
 	default:
-		u.hint = ""
-		u.eng.use(t)
+		u.hint, u.failed = "", nil
+		var a *attempt
+		ready := make(chan struct{})
+		a = u.hub.try(t, func(got target, err error) {
+			<-ready
+			u.outcome <- outcome{a, got, err}
+			u.ask()
+		})
+		u.trying = a
+		close(ready)
 	}
 }
 
-// pick is the printer chosen on the setup screen: theirs if still listed,
-// otherwise the first new one, otherwise the saved one.
-func (u *ui) pick(v view) target {
+// settle hears how trying a printer went.
+func (u *ui) settle(gtx layout.Context) {
+	for {
+		var o outcome
+		select {
+		case o = <-u.outcome:
+		default:
+			return
+		}
+		if o.a != u.trying {
+			continue // cancelled meanwhile
+		}
+		u.trying = nil
+		if o.err != nil {
+			u.failed = o.err
+			continue
+		}
+		u.code.SetText("")
+		if u.forNew {
+			u.newTile.Printer = o.t.id()
+			u.back()
+			continue
+		}
+		u.show(sheetNone)
+		u.hub.follow(u, o.t.id())
+		u.zoom, u.pan = 1, f32.Point{}
+		u.hub.tidy()
+	}
+}
+
+// pick is the printer chosen on the setup card: theirs if still listed,
+// otherwise the first new one, otherwise the one showing.
+func (u *ui) pick(v sight) target {
+	if v.phase == phaseCode && !v.choosing {
+		return target{host: v.t.host, serial: v.t.serial}
+	}
 	for _, c := range v.list {
 		if u.picked.host != "" && c.same(u.picked) {
 			return target{host: c.host, serial: c.serial}
@@ -549,33 +907,59 @@ func (u *ui) pick(v view) target {
 }
 
 func (u *ui) toggleTop() {
-	u.onTop = !u.onTop
-	on := u.onTop
-	go u.native.setOnTop(on)
-	u.eng.option(func(s *settings) { s.OnTop = on })
+	u.configure(func(t *tile) { t.OnTop = !t.OnTop })
+	u.native.setOnTop(u.config().OnTop)
 }
 
 func (u *ui) toggleFill() {
 	u.pan = f32.Point{}
-	u.eng.option(func(s *settings) { s.Fill = !s.Fill })
+	u.configure(func(t *tile) { t.Fill = !t.Fill })
 }
 
-// shape holds the window to the picture's proportions, or lets go.
-func (u *ui) shape() {
-	u.eng.mu.Lock()
-	on := u.eng.set.LockShape
-	u.eng.mu.Unlock()
-	r := u.ratio
-	if !on {
-		r = 0
+// resize steps through small, medium and large.
+func (u *ui) resize() {
+	if u.full {
+		u.fullCards = !u.fullCards
+		return
 	}
-	go u.native.setShape(r)
+	u.configure(func(t *tile) { t.Size = (t.Size + 1) % 3 })
+}
+
+// popOut gives the camera a widget of its own and leaves the print here.
+func (u *ui) popOut() {
+	was := u.config()
+	if was.Blind || was.Size == small || u.full {
+		return
+	}
+	cam := was
+	cam.Size = small
+	u.configure(func(t *tile) { t.Blind, t.Width = true, tile{Blind: true, Size: t.Size}.usual() })
+	u.spawn(cam)
+}
+
+func (u *ui) spawn(t tile) {
+	t.OnTop = u.config().OnTop
+	t.Place = u.native.beside(t)
+	n := u.hub.open(t)
+	u.hub.option(func(*settings) {})
+	go n.native.open(n)
 }
 
 func (u *ui) fullscreen() {
-	if u.mode == app.Fullscreen {
-		u.win.Option(app.Windowed.Option())
-	} else {
-		u.win.Option(app.Fullscreen.Option())
+	if u.config().Blind || u.eng.Load() == nil {
+		return
 	}
+	u.full = !u.full
+	u.fullCards = false
+	u.native.setFull(u.full)
+	u.zoom, u.pan = 1, f32.Point{}
+}
+
+// lightEvery is how many pictures pass before the glass looks again: fewer
+// while there are drops on the picture to look through.
+func (u *ui) lightEvery() int {
+	if t := u.eases["tools"]; t != nil && t.goal > 0 {
+		return 2
+	}
+	return 4
 }

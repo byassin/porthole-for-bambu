@@ -1,7 +1,12 @@
 package main
 
 import (
+	"encoding/base64"
+	"os"
+	"path/filepath"
+	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -85,36 +90,70 @@ func TestErrorTexts(t *testing.T) {
 	}
 }
 
-func TestSwitching(t *testing.T) {
+func TestPrinters(t *testing.T) {
 	a, b := target{"10.0.0.1", "A", "aaaa"}, target{"10.0.0.2", "B", "bbbb"}
 	var s settings
-	s.switchTo(a)
-	s.switchTo(b)
-	if s.cur != b || !slices.Equal(s.others, []target{a}) {
-		t.Fatalf("%+v", s)
+	s.remember(a)
+	s.remember(b)
+	if !slices.Equal(s.printers, []target{a, b}) {
+		t.Fatalf("%+v", s.printers)
 	}
-	moved := target{host: "10.0.0.9", serial: "A"}
-	if k, ok := s.known(moved); !ok || k.code != "aaaa" {
+	if k, ok := s.find(target{host: "10.0.0.9", serial: "A"}); !ok || k.code != "aaaa" {
 		t.Fatal("a printer with a new address lost its code")
 	}
-	s.switchTo(a)
-	if s.cur != a || !slices.Equal(s.others, []target{b}) {
-		t.Fatalf("%+v", s)
+	a.host = "10.0.0.9"
+	if s.remember(a); !slices.Equal(s.printers, []target{a, b}) {
+		t.Fatalf("%+v", s.printers)
+	}
+	if k, ok := s.byID("B"); !ok || k != b {
+		t.Fatal(k)
 	}
 }
 
-func TestSettingsSurvive(t *testing.T) {
+func home(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", dir)
 	t.Setenv("APPDATA", dir)
 	t.Setenv("HOME", dir)
+}
+
+func TestSettingsSurvive(t *testing.T) {
+	home(t)
 	var s settings
-	s.switchTo(target{"10.0.0.1", "A", "aaaa"})
-	s.switchTo(target{"10.0.0.2", "B", "bbbb"})
-	s.OnTop, s.Place, s.Fill = true, []int{1, 2, 300, 400}, true
+	s.remember(target{"10.0.0.1", "A", "aaaa"})
+	s.remember(target{"10.0.0.2", "B", "bbbb"})
+	s.Widgets = []tile{{Printer: "A", Size: small, Width: 500, OnTop: true, Place: []int{-40, 7}}, {Printer: "B", Size: large, Width: 340, Blind: true}}
+	s.KeepAlive = true
 	s.save()
 	r := loadSettings()
-	if r.cur != s.cur || !slices.Equal(r.others, s.others) || !r.OnTop || !slices.Equal(r.Place, s.Place) || !r.Fill {
+	if !slices.Equal(r.printers, s.printers) || !reflect.DeepEqual(r.Widgets, s.Widgets) || !r.KeepAlive || r.AlertsOff {
 		t.Fatalf("%+v", r)
+	}
+}
+
+// Whoever used version 1 or 2 keeps their printer, code and place.
+func TestOldSettings(t *testing.T) {
+	home(t)
+	code, err := lock([]byte("aaaa"))
+	if err != nil {
+		t.Skip(err)
+	}
+	locked := base64.StdEncoding.EncodeToString(code)
+	for _, old := range []string{
+		`{"printer":"10.0.0.1","serial":"A","code_locked":"` + locked + `"}`,
+		`{"printer":"10.0.0.1","serial":"A","code_locked":"` + locked + `","on_top":true,"window":[300,120,700,560],"show_details":true,
+		"other_printers":[{"printer":"10.0.0.2","serial":"B","code_locked":"` + locked + `"}]}`,
+	} {
+		os.WriteFile(filepath.Join(dataDir(), "settings.json"), []byte(old), 0o600)
+		for range 2 { // as it was, and once more after we've saved it our way
+			s := loadSettings()
+			if len(s.printers) == 0 || s.printers[0] != (target{"10.0.0.1", "A", "aaaa"}) || len(s.Widgets) != 1 || s.Widgets[0].Printer != "A" {
+				t.Fatalf("%+v", s)
+			}
+			if two := strings.Contains(old, "on_top"); two && (len(s.printers) != 2 || !s.Widgets[0].OnTop || !slices.Equal(s.Widgets[0].Place, []int{300, 120})) {
+				t.Fatalf("%+v", s)
+			}
+			s.save()
+		}
 	}
 }

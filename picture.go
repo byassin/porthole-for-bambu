@@ -7,33 +7,31 @@ import (
 	"sync/atomic"
 )
 
-// unseen is true while the window is hidden or minimised.
-var unseen atomic.Bool
-
 type picture struct{ img *image.RGBA }
 
-// A few pictures go round and round, so memory stays flat at 30 per second.
-var ring struct {
-	sync.Mutex
+// reel lets a few pictures go round and round, so memory stays flat at 30 per
+// second. Each printer has its own.
+type reel struct {
+	mu   sync.Mutex
 	pics [6]*picture
 	next int
+
+	latest, drawn atomic.Pointer[picture] // these stay out of the way
+	unseen        atomic.Bool             // nobody is looking: decode, but skip the colours
 }
 
-// The newest picture and the one being drawn stay out of the ring's way.
-var latest, drawn atomic.Pointer[picture]
-
-func takePicture(w, h int) *picture {
-	ring.Lock()
-	defer ring.Unlock()
-	i := ring.next
-	for p := ring.pics[i]; p != nil && (p == latest.Load() || p == drawn.Load()); p = ring.pics[i] {
-		i = (i + 1) % len(ring.pics)
+func (r *reel) take(w, h int) *picture {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	i := r.next
+	for p := r.pics[i]; p != nil && (p == r.latest.Load() || p == r.drawn.Load()); p = r.pics[i] {
+		i = (i + 1) % len(r.pics)
 	}
-	ring.next = (i + 1) % len(ring.pics)
-	if p := ring.pics[i]; p == nil || p.img.Rect.Dx() != w || p.img.Rect.Dy() != h {
-		ring.pics[i] = &picture{image.NewRGBA(image.Rect(0, 0, w, h))}
+	r.next = (i + 1) % len(r.pics)
+	if p := r.pics[i]; p == nil || p.img.Rect.Dx() != w || p.img.Rect.Dy() != h {
+		r.pics[i] = &picture{image.NewRGBA(image.Rect(0, 0, w, h))}
 	}
-	return ring.pics[i]
+	return r.pics[i]
 }
 
 // nv12ToRGBA converts BT.709 video to screen colours, split over a few cores.

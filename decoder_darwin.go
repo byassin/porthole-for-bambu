@@ -14,12 +14,15 @@ import (
 
 // H.264 decoding with the Mac's own hardware (VideoToolbox).
 type decoder struct {
+	ring     *reel
 	full     bool
 	sps, pps []byte
 	state    unsafe.Pointer
 }
 
-func newDecoder(_, _ int, full bool) (*decoder, error) { return &decoder{full: full}, nil }
+func newDecoder(ring *reel, _, _ int, full bool) (*decoder, error) {
+	return &decoder{ring: ring, full: full}, nil
+}
 
 func (d *decoder) close() {
 	if d.state != nil {
@@ -75,12 +78,12 @@ func (d *decoder) decode(avcc []byte, out func(*picture)) error {
 		return nil
 	}
 	defer C.macPictureFree(&img)
-	if unseen.Load() {
+	if d.ring.unseen.Load() {
 		out(nil)
 		return nil
 	}
 	w, h := int(img.width), int(img.height)
-	pic := takePicture(w, h)
+	pic := d.ring.take(w, h)
 	nv12ToRGBA(pic.img, unsafe.Slice((*byte)(img.y), int(img.yStride)*h), unsafe.Slice((*byte)(img.uv), int(img.uvStride)*((h+1)/2)),
 		int(img.yStride), int(img.uvStride), d.full)
 	out(pic)

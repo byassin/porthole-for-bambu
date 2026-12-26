@@ -1,8 +1,8 @@
 # Bambu Porthole
 
-A small live window into your Bambu Lab X2D, for Windows and Mac. It shows the
-printer's camera without opening Bambu Studio, and tells you how the print is
-going.
+Your Bambu Lab X2D as liquid glass widgets on your desktop, for Windows, with a
+Mac version to follow. They show the printer's camera without opening Bambu
+Studio, and tell you how the print is going.
 
 ![Porthole showing a pretend printer](docs/live.png)
 
@@ -10,13 +10,14 @@ going.
 
 ## What it does
 
-- Shows the live camera at full speed, fitted or filling the window, with zoom up to 8×
+- Floats on the desktop as separate cards: the live camera, the print, temperatures and AMS spools
+- Comes in small, medium and large, with or without the camera, as many widgets and printers as you like
+- Shows the camera at full speed, with zoom up to 8× and full screen
 - Says whether the picture is live, frozen (and how old it is) or gone, and reconnects by itself
-- Shows progress and time left, and if you like, temperatures and AMS spools
 - Alerts you when a print finishes, fails or pauses, or the printer reports a problem
 - Lives by the clock (Windows) or in the menu bar (Mac), and opens with Ctrl+Alt+P or ⌃⌥P
 - Lets go of the camera when hidden, so another app can use it
-- Remembers its place, size and printers, and keeps each access code locked on your computer
+- Remembers each widget's place and size, and your printers, and keeps each access code locked on your computer
 
 It only listens. It can't start, pause or stop a print.
 
@@ -37,7 +38,9 @@ The X2D serves its camera as H.264 over RTSPS on port 322, and publishes its
 status over MQTT on port 8883. Porthole reads both directly, with no cloud and
 no server in between. The video is decoded by Windows (Media Foundation) or
 macOS (VideoToolbox), so there is nothing else to install. The interface is
-drawn with [Gio](https://gioui.org).
+drawn with [Gio](https://gioui.org), and the glass is worked out pixel by pixel
+in `liquid.go`. On Windows each widget is a window with nothing but what's drawn
+in it (`stage_windows.go`).
 
 The access code is locked with Windows' own encryption (DPAPI), or with a key
 in the Mac's Keychain. The printer uses a certificate that Bambu Lab signs

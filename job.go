@@ -343,11 +343,11 @@ func receive(r *bufio.Reader) (byte, []byte, error) {
 func (e *engine) followJob() {
 	waits := []time.Duration{3, 5, 10, 30, 60}
 	fails, last := 0, ""
-	for {
-		ctx, cancel := context.WithCancel(context.Background())
+	for e.life.Err() == nil {
+		ctx, cancel := context.WithCancel(e.life)
 		e.mu.Lock()
 		e.jobCancel = cancel
-		t := e.set.cur
+		t := e.t
 		e.mu.Unlock()
 		if t.host == "" || t.code == "" || t.serial == "" {
 			wait(e.jobWake, time.Minute)
@@ -384,19 +384,19 @@ func (e *engine) hear(ctx context.Context, j job) {
 	}
 	old := e.job
 	e.job = j
-	on := !e.set.AlertsOff
 	news := e.alarm.news(old, j)
 	e.mu.Unlock()
+	on := !e.hub.settings().AlertsOff
 	was := old
 	was.at = j.at
 	if !reflect.DeepEqual(was, j) || j.at.Sub(old.at) > jobFresh {
-		e.redraw()
-		e.tray.tip(j.line(j.at))
+		e.hub.redraw(e)
+		e.hub.tray.tip(j.line(j.at))
 	}
 	for _, n := range news {
 		log.Printf("alert (%v): %s", on, n.title)
 		if on {
-			e.tray.notify(n)
+			e.hub.tray.notify(n)
 		}
 	}
 }
