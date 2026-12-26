@@ -6,7 +6,6 @@ import (
 	"image"
 	"io"
 	"log"
-	"math"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -16,7 +15,6 @@ import (
 
 	"gioui.org/f32"
 	"gioui.org/gpu/headless"
-	"gioui.org/io/clipboard"
 	"gioui.org/io/input"
 	"gioui.org/io/key"
 	"gioui.org/io/pointer"
@@ -114,6 +112,7 @@ type nativeWindow struct {
 	pullWide int
 	pullHigh int
 	failures int
+	frames   int
 	atRight  bool
 	restX    int // where the person put it
 	restY    int
@@ -121,7 +120,6 @@ type nativeWindow struct {
 
 var stages = make(map[uintptr]*nativeWindow) // by window; see stageLock
 var stageLock = make(chan struct{}, 1)
-var stagesOpen atomic.Int32
 var goodbye = make(chan struct{})
 
 func (h *hub) run() {
@@ -237,7 +235,6 @@ func (n *nativeWindow) create() {
 		return
 	}
 	n.hwnd.Store(hwnd)
-	stagesOpen.Add(1)
 	n.rescale()
 	if n.atRight {
 		n.at.X = in.Max.X - int(float32(t.Width+2*margin)*n.scale)
@@ -435,9 +432,6 @@ func (n *nativeWindow) draw() {
 		return
 	}
 	n.failures = 0
-	if slow := time.Since(start); dbg {
-		log.Print("frame ", slow, " ", size)
-	}
 	if at, ok := n.router.WakeupTime(); ok {
 		n.wake(at.Sub(start))
 	}
@@ -452,6 +446,10 @@ func (n *nativeWindow) wake(d time.Duration) {
 
 // paint renders the frame on the graphics card and gives it to Windows.
 func (n *nativeWindow) paint(size image.Point) error {
+	if n.frames++; n.frames > 100_000 && !n.over { // about an hour: start fresh, so nothing can pile up
+		n.frames = 0
+		n.release()
+	}
 	need := image.Pt((size.X+127)&^127, (size.Y+127)&^127)
 	if n.gpu == nil || need.X > n.gpuSize.X || need.Y > n.gpuSize.Y || n.gpuSize.X*n.gpuSize.Y > 3*need.X*need.Y {
 		n.release()
@@ -567,9 +565,6 @@ func stageProc(hwnd, msg, wp, lp uintptr) uintptr {
 }
 
 func (n *nativeWindow) handle(hwnd uintptr, msg uint32, wp, lp uintptr) (uintptr, bool) {
-	if dbg {
-		log.Printf("%x %x %x", msg, wp, lp)
-	}
 	switch msg {
 	case wmFrame:
 		n.hearInput()
@@ -863,7 +858,6 @@ func (n *nativeWindow) clipboard() {
 	if _, b, ok := n.router.WriteClipboard(); ok {
 		writeClipboard(string(b))
 	}
-	_ = clipboard.ReadCmd{}
 }
 
 func readClipboard() (string, bool) {
@@ -976,6 +970,3 @@ func (n *nativeWindow) settled() {
 	at := []int{n.at.X, n.at.Y}
 	n.u.configure(func(t *tile) { t.Place = at })
 }
-
-var _ = math.Pi
-var dbg = false
