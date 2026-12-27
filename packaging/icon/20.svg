@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+<defs>
+<radialGradient id="air3" gradientUnits="userSpaceOnUse" cx="262" cy="292" r="270"><stop offset="0" stop-color="#D2FFEF"/><stop offset=".3" stop-color="#74F5C8"/><stop offset=".75" stop-color="#27D3A6"/><stop offset="1" stop-color="#14B296"/></radialGradient>
+<clipPath id="q"><circle cx="256" cy="256" r="225.28"/></clipPath>
+</defs>
+<circle cx="256" cy="256" r="256" fill="#86F3CE"/>
+<g clip-path="url(#q)">
+<rect width="512" height="512" fill="url(#air3)"/>
+<rect x="102.40" y="320.00" width="307.20" height="128.00" rx="10.24" fill="#0B7674"/>
+<rect x="0" y="409.60" width="512" height="512" fill="#0A3443"/>
+<rect x="102.40" y="256.00" width="204.80" height="76.80" rx="15.36" fill="#fff"/>
+<path d="M153.60 0 H358.40 V128.00 H307.20 V179.20 L281.60 256.00 H230.40 L204.80 179.20 V128.00 H153.60 Z" fill="#0F1828"/>
+</g>
+</svg>

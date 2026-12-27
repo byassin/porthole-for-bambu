@@ -209,7 +209,7 @@ func newUI(h *hub, t tile) *ui {
 	u.th.Shaper = text.NewShaper(text.NoSystemFonts(), text.WithCollection(faces()))
 	u.th.Face = "Inter"
 	u.th.Palette = material.Palette{Bg: ink, Fg: paper, ContrastBg: leaf, ContrastFg: ink}
-	u.mark = paint.NewImageOp(emblem(256))
+	u.mark = paint.NewImageOp(emblem())
 	u.code = widget.Editor{SingleLine: true, Submit: true, MaxLen: 32}
 	u.addr = widget.Editor{SingleLine: true, Submit: true, MaxLen: 64}
 	return u
