@@ -21,7 +21,7 @@ osascript -e 'tell application "Finder" to close every window'
 cp -R "/Volumes/Porthole for Bambu/Porthole for Bambu.app" /Applications/
 hdiutil detach "/Volumes/Porthole for Bambu"
 app="/Applications/Porthole for Bambu.app"
-codesign --verify --deep --strict "$app" || failed=1
+codesign --verify --deep --strict --verbose=2 "$app" 2>&1 | tee out/sign.log; [ "${PIPESTATUS[0]}" = 0 ] || { echo "signature not valid"; failed=1; }
 hand() { out/hand "$@"; sleep 1; }
 { hand screen "${SCREEN:-1024}"; system_profiler SPDisplaysDataType | tail -12; } 2>&1 | tee out/screen.log
 open "$app"; sleep 6; shot 01
@@ -57,7 +57,7 @@ open "$app"; sleep 7; shot 15; at           # the code, the place and the size a
 } 2>&1 | tee out/use.log
 osascript -e 'tell application "Porthole for Bambu" to quit' || true
 sleep 2
-pgrep -f 'MacOS/Porthole' && failed=1
+pgrep -f "MacOS/Porthole" && { echo "still open"; failed=1; }
 cp "$HOME/Library/Application Support/Porthole/porthole.log" out/
 ls ~/Library/Logs/DiagnosticReports | grep -i porthole && cat ~/Library/Logs/DiagnosticReports/Porthole* > out/crash.log
 exit ${failed:-0}
