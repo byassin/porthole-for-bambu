@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"log"
 	"net"
 	"os"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -26,6 +29,11 @@ const report = `{"command":"push_status","gcode_state":"RUNNING","mc_percent":57
 "ams":{"tray_now":"0","ams":[{"id":"0","humidity":"4","humidity_raw":"21","temp":"27.6","tray":[
 {"id":"0","tray_type":"PLA","tray_color":"14C2B8FF","remain":72},{"id":"1","tray_type":"PETG","tray_color":"F2F4F6FF","remain":45},
 {"id":"2","tray_type":"PLA","tray_color":"FF7A3CFF","remain":62},{"id":"3","tray_type":"","tray_color":"00000000","remain":-1}]}]}}`
+
+// What a P1S says instead: one nozzle, no chamber sensor (it says 5), and an AMS
+// that tells what is in it in numbers.
+const p1 = `{"nozzle_temper":219.8,"nozzle_target_temper":220,"bed_temper":55,"bed_target_temper":55,"chamber_temper":5,"msg":0}`
+const part = `{"nozzle_temper":220.3,"msg":1,"ams":{"ams":[{"id":"0","tray":[{"id":"0","remain":71}]}]}}`
 
 func status(l net.Listener, code string) {
 	for {
@@ -97,12 +105,17 @@ func serve(x net.Conn, code string) {
 	log.Print("status open")
 	defer log.Print("status closed")
 	var mu sync.Mutex
+	var asked atomic.Bool
 	for {
 		kind, b, err := read(x)
 		if err != nil {
 			return
 		}
 		switch kind >> 4 {
+		case 3:
+			if bytes.Contains(b, []byte("pushall")) {
+				asked.Store(true)
+			}
 		case 8:
 			topic, _ := str(b[2:])
 			mu.Lock()
@@ -114,6 +127,17 @@ func serve(x net.Conn, code string) {
 					json.Unmarshal([]byte(report), &r)
 					for k, v := range control() {
 						r[k] = v
+					}
+					if photoFiles != "" && !asked.Swap(false) { // only what changed
+						json.Unmarshal([]byte(part), &r)
+						for k := range r {
+							if !strings.Contains(part, `"`+k+`"`) {
+								delete(r, k)
+							}
+						}
+					} else if photoFiles != "" {
+						json.Unmarshal([]byte(p1), &r)
+						delete(r, "device")
 					}
 					j, _ := json.Marshal(map[string]any{"print": r})
 					if ctl("quiet") == nil {

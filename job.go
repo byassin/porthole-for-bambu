@@ -16,6 +16,7 @@ import (
 	"math"
 	"net"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -90,20 +91,61 @@ func (f *feed) add(payload []byte) bool {
 	if f.all == nil {
 		f.all = map[string]any{}
 	}
-	merge(f.all, m.Print)
+	merge(f.all, m.Print, !(&feed{m.Print}).whole())
 	return true
 }
 
-func merge(into, from map[string]any) {
+// whole says whether everything has been heard at least once.
+func (f *feed) whole() bool {
+	return f.all["gcode_state"] != nil && f.all["mc_percent"] != nil && f.all["ams"] != nil && (f.all["bed_temper"] != nil || f.all["device"] != nil)
+}
+
+// merge puts a report over the last one. When it's only a part, a list in it may
+// be a part too: its items are matched by their numbers.
+func merge(into, from map[string]any, part bool) {
 	for k, v := range from {
-		if a, ok := v.(map[string]any); ok {
-			if b, ok := into[k].(map[string]any); ok {
-				merge(b, a)
+		switch v := v.(type) {
+		case map[string]any:
+			if old, ok := into[k].(map[string]any); ok {
+				merge(old, v, part)
+				continue
+			}
+		case []any:
+			if old, ok := into[k].([]any); ok && part && numbered(v) && numbered(old) {
+				into[k] = mergeList(old, v)
 				continue
 			}
 		}
 		into[k] = v
 	}
+}
+
+func numbered(l []any) bool {
+	for _, x := range l {
+		if m, ok := x.(map[string]any); !ok || m["id"] == nil {
+			return false
+		}
+	}
+	return len(l) > 0
+}
+
+func mergeList(old, news []any) []any {
+	for _, x := range news {
+		m := x.(map[string]any)
+		i := slices.IndexFunc(old, func(o any) bool { return num(o.(map[string]any)["id"], -1) == num(m["id"], -2) })
+		if i < 0 {
+			old = append(old, m)
+		} else {
+			merge(old[i].(map[string]any), m, true)
+		}
+	}
+	return old
+}
+
+// bits reads the printer's lists of what is there, like "1f".
+func bits(v any) (uint64, bool) {
+	n, err := strconv.ParseUint(plain(v), 16, 64)
+	return n, err == nil
 }
 
 // num takes 64, 64.0 or "64": printers and firmware versions differ.
@@ -173,14 +215,19 @@ func (f *feed) job(now time.Time) job {
 	}
 	if h, ok := packed(dict(dev["ctc"], "info")["temp"]); ok {
 		j.chamber = &h
-	} else if t := num(p["chamber_temper"], 0); t > 0 {
+	} else if t := num(p["chamber_temper"], 0); t > 0 && t != 5 { // printers without a sensor say 5
 		j.chamber = &heat{t, 0}
 	}
 
 	ams := dict(p["ams"])
 	in := num(ams["tray_now"], 255)
+	units, haveUnits := bits(ams["ams_exist_bits"])
+	trays, haveTrays := bits(ams["tray_exist_bits"])
 	for _, u := range list(ams["ams"]) {
 		id := num(u["id"], 0)
+		if haveUnits && id < 4 && units>>id&1 == 0 {
+			continue
+		}
 		unit := amsUnit{id: id, humidity: num(u["humidity_raw"], -1)}
 		for _, t := range list(u["tray"]) {
 			n := num(t["id"], 0)
@@ -191,6 +238,9 @@ func (f *feed) job(now time.Time) job {
 			s := slot{kind: plain(t["tray_type"]), remain: num(t["remain"], -1), active: in == where}
 			if c, err := hex.DecodeString(plain(t["tray_color"])); err == nil && len(c) == 4 && c[3] > 0 {
 				s.colour = color.NRGBA{c[0], c[1], c[2], 255}
+			}
+			if haveTrays && id < 4 && n < 4 && trays>>(id*4+n)&1 == 0 { // taken out since
+				s = slot{remain: -1}
 			}
 			unit.slots = append(unit.slots, s)
 		}
@@ -211,18 +261,24 @@ func (f *feed) job(now time.Time) job {
 
 var errJobCode = errors.New("access code refused")
 
-// follow reports what the printer is doing until ctx ends or the line drops.
-func follow(ctx context.Context, t target, tell func(job)) error {
-	raw, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", net.JoinHostPort(t.host, "8883"))
+// signIn opens the status feed. Its answer is also the surest word on whether
+// the code is right.
+func signIn(ctx context.Context, host, code string) (*tls.Conn, *bufio.Reader, error) {
+	raw, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", net.JoinHostPort(host, "8883"))
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
-	defer raw.Close()
+	good := false
+	defer func() {
+		if !good {
+			raw.Close()
+		}
+	}()
 	defer context.AfterFunc(ctx, func() { raw.Close() })()
 	c := tls.Client(raw, &tls.Config{InsecureSkipVerify: true}) // Bambu's own certificate, see find.go
 	c.SetDeadline(time.Now().Add(10 * time.Second))
 	if err := c.HandshakeContext(ctx); err != nil {
-		return err
+		return nil, nil, err
 	}
 	r := bufio.NewReader(c)
 
@@ -230,23 +286,35 @@ func follow(ctx context.Context, t target, tell func(job)) error {
 	rand.Read(id)
 	hello := append(str("MQTT"), 4, 0xC2, 0, keepAlive)
 	hello = append(hello, str("porthole-"+hex.EncodeToString(id))...)
-	hello = append(append(hello, str("bblp")...), str(t.code)...)
+	hello = append(append(hello, str("bblp")...), str(code)...)
 	if err := send(c, 0x10, hello); err != nil {
-		return err
+		return nil, nil, err
 	}
 	kind, body, err := receive(r)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	if kind>>4 != 2 || len(body) < 2 {
-		return errors.New("unexpected answer to the login")
+		return nil, nil, errors.New("unexpected answer to the login")
 	}
 	if body[1] == 4 || body[1] == 5 {
-		return errJobCode
+		return nil, nil, errJobCode
 	}
 	if body[1] != 0 {
-		return fmt.Errorf("login refused (%d)", body[1])
+		return nil, nil, fmt.Errorf("login refused (%d)", body[1])
 	}
+	good = true
+	return c, r, nil
+}
+
+// follow reports what the printer is doing until ctx ends or the line drops.
+func follow(ctx context.Context, t target, tell func(job)) error {
+	c, r, err := signIn(ctx, t.host, t.code)
+	if err != nil {
+		return err
+	}
+	defer c.NetConn().Close()
+	defer context.AfterFunc(ctx, func() { c.NetConn().Close() })()
 	if err := send(c, 0x82, append(append([]byte{0, 1}, str("device/"+t.serial+"/report")...), 0)); err != nil {
 		return err
 	}
@@ -256,7 +324,7 @@ func follow(ctx context.Context, t target, tell func(job)) error {
 	heard := time.Now()
 	for {
 		// Wake now and then without losing our place inside a packet.
-		c.SetReadDeadline(time.Now().Add(5 * time.Second))
+		c.SetReadDeadline(time.Now().Add(3100 * time.Millisecond))
 		_, err := r.Peek(1)
 		now := time.Now()
 		if now.Sub(pinged) > keepAlive*time.Second/2 {
@@ -265,8 +333,9 @@ func follow(ctx context.Context, t target, tell func(job)) error {
 			}
 			pinged = now
 		}
-		// Most printers send everything every second. Ask once if ours doesn't.
-		if !asked && all.all["gcode_state"] == nil && now.Sub(started) > 6*time.Second {
+		// Most printers send everything every second. The P1 and A series send only
+		// what changes, so those are asked once for the rest.
+		if !asked && !all.whole() && now.Sub(started) > 3*time.Second {
 			asked = true
 			ask := append(str("device/"+t.serial+"/request"), `{"pushing":{"sequence_id":"0","command":"pushall"}}`...)
 			if err := send(c, 0x30, ask); err != nil {

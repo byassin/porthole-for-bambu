@@ -9,17 +9,16 @@ Porthole shows your printer's live camera without opening Bambu Studio, and tell
 you how the print is going. It talks straight to the printer on your own network:
 no cloud, no account, no server to run.
 
-It was made for the **X2D**. The Windows version is used with a real one. The Mac
-version is new, and has only been tested with a pretend printer so far. Other Bambu
-Lab printers haven't been tried.
+It's made for every Bambu Lab printer with a camera, from the A1 mini to the H2 series.
+See [which printers](#which-printers) for what has been tried so far.
 
 *The pictures on this page show the pretend printer that Porthole is tested with.*
 
 ## What it does
 
-- **Live camera** at full speed, with zoom up to 8× and full screen
+- **Live camera**, as fast as the printer sends it, with zoom up to 8× and full screen
 - **Print progress**: percent, layer, time left and when it will be done
-- **Temperatures and AMS**: both nozzles, bed, chamber, and what's on each spool
+- **Temperatures and AMS**: nozzles, bed, chamber, and what's on each spool
 - **Alerts** when a print finishes, fails or pauses, or the printer reports a problem
 - **Always tells you where you stand**: live, frozen (and how old the picture is) or offline, and it reconnects by itself
 - **Lives by the clock** (Windows) or **in the menu bar** (Mac), and opens with one shortcut
@@ -47,17 +46,22 @@ You see what each one changes while you change it.
 
 ## Set up
 
-**1. On the printer,** open **Settings > General** and turn on **LAN Only Liveview**.
-Leave **LAN Only Mode** off, so cloud printing and Bambu Handy keep working.
+**1. On the printer,** switch the camera on for your own network.
 
-**2. On your computer,** get the newest zip from [Releases](../../releases/latest), unzip it and open Porthole for Bambu.
+| | Where |
+| --- | --- |
+| **X1, X2, P2 and H2 series** | **Settings > General > LAN Only Liveview**. Leave **LAN Only Mode** off, so cloud printing and Bambu Handy keep working. |
+| **A1 series** | **Settings > Camera Options > Video** |
+| **P1 series** | Nothing to switch on |
 
-| | Needs | The first time |
+**2. On your computer,** get Porthole from [Releases](../../releases/latest).
+
+| | Download | The first time |
 | --- | --- | --- |
-| **Windows** | Windows 10 or 11 | Windows may say it doesn't know the app. Choose **More info**, then **Run anyway**. |
-| **Mac** | macOS 12 or later, Intel or Apple silicon | macOS stops it, because it isn't signed with an Apple developer account. Open **System Settings > Privacy & Security**, scroll down and choose **Open Anyway**. If it asks, let Porthole find devices on your local network: that's the printer. |
+| **Windows** 10 or 11 | `Porthole-for-Bambu-Setup.exe`. Open it and choose **Install**. | Windows may say it doesn't know the app. Choose **More info**, then **Run anyway**. |
+| **macOS** 12 or later, Intel or Apple silicon | `Porthole-for-Bambu.dmg`. Open it and drag Porthole to Applications. | macOS stops it, because it isn't signed with an Apple developer account. Open **System Settings > Privacy & Security**, scroll down and choose **Open Anyway**. If it asks, let Porthole find devices on your local network: that's the printer. |
 
-**3. Type the access code** from the printer's screen (**Settings > Network**) and press **Watch**.
+**3. Type the access code** from the printer's screen (with its network or LAN settings) and press **Watch**.
 
 The computer and the printer need to be on the same network.
 
@@ -77,6 +81,21 @@ The computer and the printer need to be on the same network.
 
 Closing a widget only puts it away. To quit, use the icon by the clock or in the menu bar.
 
+To update, install the new version over the old one. To remove it, use **Installed
+apps** on Windows, or drag it to the Trash on a Mac.
+
+## Which printers
+
+| | Camera | Tried on a real one |
+| --- | --- | --- |
+| **X2D** | Video | Yes, on Windows |
+| **X1, P2 and H2 series** | Video, the same way as the X2D | Not yet |
+| **P1 and A series** | A photo or two a second. That's all these printers send. | Not yet |
+
+The ones marked "not yet" follow how those printers are known to work, and were
+tested with a pretend printer. The Mac version has only met the pretend printer
+too. If you try one, [an issue](../../issues) saying how it went is very welcome.
+
 ## If something doesn't work
 
 <img src="docs/offline.jpg" width="300" align="right" alt="The help that shows when the printer is offline">
@@ -84,7 +103,7 @@ Closing a widget only puts it away. To quit, use the icon by the clock or in the
 Porthole says what's wrong and what to check.
 
 - **The printer isn't answering:** check that it's on, and on the same network as your computer. Guest networks often keep devices apart.
-- **The camera is switched off:** turn on **LAN Only Liveview** on the printer.
+- **The camera is switched off:** turn on **LAN Only Liveview** on the printer. On an A1 it's **Video**, in the camera options.
 - **The camera is busy:** the printer may show its camera to only one app at a time. Close the other one.
 - **The code doesn't work:** read it again on the printer's screen. It changes when you refresh it there.
 - **It worked before an update of the printer:** check that LAN Only Liveview is still on.
@@ -106,38 +125,32 @@ without checking who signed it. Use it on a network you trust.
 
 ## How it works
 
-The X2D serves its camera as H.264 over RTSPS on port 322, and publishes its
-status over MQTT on port 8883. Porthole reads both directly. Windows (Media
+The X, H and P2 series serve their camera as H.264 over RTSPS on port 322. The P1
+and A series send JPEG photos over TLS on port 6000. All of them publish their
+status over MQTT on port 8883. Porthole reads these directly. Windows (Media
 Foundation) or macOS (VideoToolbox) decodes the video, so there is nothing else to
 install. The interface is drawn with [Gio](https://gioui.org), and the glass is
 worked out pixel by pixel in `liquid.go`.
-
-Other Bambu Lab printers that serve RTSPS on port 322 may work too. If you try one,
-an issue saying how it went is welcome.
 
 ## Build it
 
 You need Go 1.26 or later.
 
 ```sh
-packaging/windows.sh   # Porthole for Bambu.exe, from any system
-packaging/mac.sh       # Porthole for Bambu.app, on a Mac with Xcode's command line tools
+packaging/windows.sh   # the Windows installer, from any system
+packaging/mac.sh       # the Mac disk image, on a Mac with Xcode's command line tools
 ```
 
 There is a pretend printer to try things on, with no printer needed:
 
 ```sh
 cd pretend-printer
-go run . -h264 scene.h264 -ip 127.0.0.1   # access code a1b2c3d4
+go run . -h264 scene.h264 -ip 127.0.0.1        # access code a1b2c3d4
+go run . -photos 'photos/*.jpg' -ip 127.0.0.1  # the same, as a P1S
 ```
-
-## Thanks
-
-To the [ha-bambulab](https://github.com/greghesp/ha-bambulab) project for
-collecting the printer's error texts, and to the authors of everything in
-[Licences.txt](packaging/Licences.txt).
 
 ## Licence
 
-[MIT](LICENSE). This is an independent project. It isn't made, endorsed or
+[MIT](LICENSE). The parts it's built from are in [Licences.txt](packaging/Licences.txt).
+This is an independent project. It isn't made, endorsed or
 supported by Bambu Lab, whose names belong to them.

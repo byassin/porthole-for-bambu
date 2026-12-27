@@ -25,7 +25,7 @@
           "name": "PortholeForBambu",
           "version": "3.4.0.0"
         },
-        "description": "Live window into a Bambu Lab X2D",
+        "description": "Live window into a Bambu Lab printer",
         "minimum-os": "win10",
         "execution-level": "as invoker",
         "dpi-awareness": "per monitor v2",

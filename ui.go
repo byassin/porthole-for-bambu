@@ -278,6 +278,7 @@ func (u *ui) sight() sight {
 	}
 	s.choosing = u.open == sheetSetup && len(s.set.printers) > 0
 	s.setup = u.open == sheetSetup || e == nil || s.phase == phaseCode && u.open == sheetNone
+	s.setup = s.setup && h.guest == nil
 	if s.setup {
 		for _, p := range s.set.printers {
 			if u.forNew {
@@ -603,6 +604,9 @@ func (u *ui) layers(gtx layout.Context, v sight) []layer {
 	if one != nil {
 		return []layer{{name: name, w: one, goal: 1}}
 	}
+	if n := u.hub.guest; n != nil {
+		return []layer{{name: "install", w: n.card(u), goal: 1}}
+	}
 	size := v.tile.Size
 	if u.full {
 		size = large
@@ -727,7 +731,7 @@ func (u *ui) camera(gtx layout.Context, v sight) {
 			u.haze(gtx, r)
 		}
 		drawImage(gtx.Ops, u.shownOp, f32.Pt(u.scale*float32(u.shownK), u.scale*float32(u.shownK)), u.off)
-		live := v.phase == phaseLive && stale < picFresh
+		live := v.phase == phaseLive && stale < v.fresh()
 		if veil := u.ease(gtx, "veil", 1-on(live), 300*time.Millisecond); veil > 0 {
 			paint.Fill(gtx.Ops, rgba{0x08, 0x0B, 0x0E, uint8(0x9C * veil)})
 		}
@@ -950,6 +954,10 @@ func (u *ui) input(gtx layout.Context, v sight) {
 		}
 	}
 
+	if n := u.hub.guest; n != nil {
+		n.input(gtx, u)
+		return
+	}
 	filters := []event.Filter{key.Filter{Name: key.NameF11}, key.Filter{Name: key.NameEscape}}
 	if !v.setup {
 		for _, n := range []key.Name{"F", "T", "I", "N", "0", "+", "=", "-"} {

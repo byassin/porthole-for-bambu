@@ -23,19 +23,28 @@ jobs:
           out/printer.exe -h264 pretend-printer/scene.h264 -ip 127.0.0.1 -ctl out/ctl > out/printer.log 2>&1 &
           sleep 3
           PORTHOLE_HOST=127.0.0.1 PORTHOLE_CODE=a1b2c3d4 PORTHOLE_PNG=out/frame.png go test -run 'TestWatch|TestSeed' -v . | tee out/test.log
-          "out/Porthole for Bambu/Porthole for Bambu.exe" &
+          out/Porthole-for-Bambu-Setup.exe & setup=$!
+          sleep 6
+          powershell -File packaging/shot.ps1 out/setup.png
+          kill $setup
+          out/Porthole-for-Bambu-Setup.exe --quiet
+          app="$LOCALAPPDATA/Programs/Porthole for Bambu/Porthole for Bambu.exe"
+          "$app" &
           sleep 12
           powershell -File packaging/shot.ps1 out/1.png
           echo '{"gcode_state":"FINISH","mc_percent":100,"mc_remaining_time":0}' > out/ctl
           sleep 4
           powershell -File packaging/shot.ps1 out/2.png
           cp "$APPDATA/Porthole/porthole.log" out/ || true
+          reg query 'HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\PortholeForBambu' | tee out/installed.log
+          "$app" --uninstall --quiet
+          if test -e "$LOCALAPPDATA/Programs/Porthole for Bambu" -o -e "$APPDATA/Microsoft/Windows/Start Menu/Programs/Porthole for Bambu.lnk"; then echo "still there"; exit 1; fi
       - if: always()
         uses: actions/upload-artifact@v4
         with:
           name: windows
           path: |
-            out/*.zip
+            out/Porthole-for-Bambu-Setup.exe
             out/*.png
             out/*.log
   mac:
@@ -53,7 +62,7 @@ jobs:
         with:
           name: mac
           path: |
-            out/*.zip
+            out/*.dmg
             out/*.png
             out/*.log
   release:
@@ -67,9 +76,9 @@ jobs:
       - uses: actions/download-artifact@v4
         with: { path: got }
       - run: |
-          (cd got && mv windows/*.zip mac/*.zip . && sha256sum *.zip | tee SHA256SUMS.txt)
+          (cd got && mv windows/*Setup.exe mac/*.dmg . && sha256sum *.exe *.dmg | tee SHA256SUMS.txt)
           about=(--title "Porthole for Bambu ${GITHUB_REF_NAME#v}" --notes-file "packaging/Release notes.md")
           gh release edit "$GITHUB_REF_NAME" "${about[@]}" 2>/dev/null || gh release create "$GITHUB_REF_NAME" "${about[@]}"
-          gh release upload "$GITHUB_REF_NAME" got/*.zip got/SHA256SUMS.txt --clobber
+          gh release upload "$GITHUB_REF_NAME" got/*.exe got/*.dmg got/SHA256SUMS.txt --clobber
         env:
           GH_TOKEN: ${{ github.token }}

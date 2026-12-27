@@ -90,6 +90,12 @@ func (h *hub) run() {
 		procSetDpiAware.Call(^uintptr(3)) // per monitor, version 2
 	}
 	registerStage()
+	if h.guest != nil {
+		u := h.open(tile{Width: 360, Blind: true})
+		u.native.open(u)
+		<-goodbye
+		return
+	}
 	h.start()
 	for _, t := range h.settings().Widgets {
 		u := h.open(t)
@@ -175,7 +181,9 @@ func (n *nativeWindow) create() {
 	}
 	mon := monitorAt(at.Add(image.Pt(200, 120)))
 	_, in := monitorOf(mon)
-	if !placed { // near the right edge, where widgets live
+	if n.u.hub.guest != nil { // the installer stands in the middle
+		at = image.Pt(in.Min.X+in.Dx()/2, in.Min.Y+in.Dy()/4)
+	} else if !placed { // near the right edge, where widgets live
 		at = image.Pt(in.Max.X-in.Dx()/3, in.Min.Y+in.Dy()/12)
 		n.atRight = true
 	}
@@ -199,6 +207,9 @@ func (n *nativeWindow) create() {
 	}
 	n.hwnd.Store(hwnd)
 	n.rescale()
+	if n.u.hub.guest != nil {
+		n.at.X -= int(float32(t.Width+2*margin) * n.scale / 2)
+	}
 	if n.atRight {
 		n.at.X = in.Max.X - int(float32(t.Width+2*margin)*n.scale)
 		n.atRight = false
@@ -515,7 +526,7 @@ func (n *nativeWindow) handle(hwnd uintptr, msg uint32, wp, lp uintptr) (uintptr
 		if n.buttons == 0 {
 			procReleaseCapture.Call()
 		}
-		if msg == 0x0205 {
+		if msg == 0x0205 && n.u.hub.guest == nil {
 			n.u.hub.tray.askMenu()
 		}
 	case 0x0215: // the mouse was taken away
@@ -592,6 +603,10 @@ func (n *nativeWindow) handle(hwnd uintptr, msg uint32, wp, lp uintptr) (uintptr
 			n.u.ask()
 		}
 	case 0x0010: // close
+		if n.u.hub.guest != nil {
+			go leave()
+			break
+		}
 		if len(n.u.hub.settings().printers) == 0 {
 			go n.u.hub.quit()
 			break

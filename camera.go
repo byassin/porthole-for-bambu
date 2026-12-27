@@ -2,14 +2,17 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
@@ -18,10 +21,15 @@ import (
 	"github.com/pion/rtp"
 )
 
-// The X2D serves its chamber camera as H.264 over RTSPS on port 322, but only
-// while "LAN Only Liveview" is on. The login is "bblp" plus the access code.
+// Bambu Lab printers have one of two cameras. The X, H and P2 series serve
+// H.264 over RTSPS on port 322, but only while "LAN Only Liveview" is on. The
+// P1 and A series send a photo or two a second on port 6000; see stills.go.
+// The login is "bblp" plus the access code for both.
 
-const cameraPort = "322"
+const (
+	cameraPort = "322"
+	stillsPort = "6000"
+)
 
 var (
 	errCode      = errors.New("access code refused")
@@ -44,15 +52,47 @@ func watch(ctx context.Context, host, code string, ring *reel, show func(*pictur
 	return fmt.Errorf("%w (%w)", errBusy, err)
 }
 
+// whichCamera finds out how this printer shows its camera.
+func whichCamera(ctx context.Context, host string) (stills bool, err error) {
+	video, photos := make(chan error, 1), make(chan bool, 1)
+	go func() {
+		c, err := (&net.Dialer{Timeout: 4 * time.Second}).DialContext(ctx, "tcp", net.JoinHostPort(host, cameraPort))
+		if err != nil {
+			video <- err
+			return
+		}
+		defer c.Close()
+		// Some printers with the switch off do answer, only to hang up at once.
+		c.SetDeadline(time.Now().Add(5 * time.Second))
+		err = tls.Client(c, &tls.Config{InsecureSkipVerify: true}).HandshakeContext(ctx) // Bambu's own certificate, see find.go
+		if errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET) {
+			video <- errSwitch
+			return
+		}
+		video <- nil
+	}()
+	go func() { photos <- portOpen(ctx, net.JoinHostPort(host, stillsPort)) }()
+	err = <-video
+	switch {
+	case err == nil:
+		return false, nil
+	case <-photos:
+		return true, nil
+	case errors.Is(err, errSwitch), portOpen(ctx, net.JoinHostPort(host, "8883")):
+		return false, errSwitch
+	}
+	return false, errAway
+}
+
 func stream(ctx context.Context, host, code string, ring *reel, show func(*picture)) error {
 	addr := net.JoinHostPort(host, cameraPort)
-	if c, err := (&net.Dialer{Timeout: 4 * time.Second}).DialContext(ctx, "tcp", addr); err != nil {
-		if portOpen(ctx, net.JoinHostPort(host, "8883")) {
-			return errSwitch
-		}
-		return errAway
-	} else {
-		c.Close()
+	stills, err := whichCamera(ctx, host)
+	if err != nil {
+		return err
+	}
+	ring.stills.Store(stills)
+	if stills {
+		return photos(ctx, host, code, ring, show)
 	}
 
 	u := url.URL{Scheme: "rtsps", User: url.UserPassword("bblp", code), Host: addr, Path: "/streaming/live/1"}

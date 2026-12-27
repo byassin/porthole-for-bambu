@@ -24,6 +24,8 @@ const (
 	wmMenu   = 0x8004 // from a widget: show the menu here
 	wmShow   = 0x8003 // from a second Porthole: come to the front
 
+	wmQuit = 0x8005 // from the installer: close
+
 	menuOpen, menuAlerts, menuKeep, menuQuit, menuAdd = 1, 2, 3, 4, 5
 )
 
@@ -167,6 +169,9 @@ func (t *tray) proc(hwnd, msg, wp, lp uintptr) uintptr {
 		return 0
 	case wmShow:
 		t.hooks.open()
+		return 0
+	case wmQuit:
+		go t.hooks.quit()
 		return 0
 	case 0x0312: // the shortcut
 		t.hooks.toggle()

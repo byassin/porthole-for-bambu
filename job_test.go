@@ -157,3 +157,29 @@ func TestOldSettings(t *testing.T) {
 		}
 	}
 }
+
+// The P1 and A series send everything once, then only what changes.
+func TestParts(t *testing.T) {
+	var f feed
+	f.add([]byte(`{"print":{"nozzle_temper":24}}`))
+	if f.whole() {
+		t.Fatal("one number isn't the whole report")
+	}
+	f.add([]byte(`{"print":{"gcode_state":"RUNNING","mc_percent":10,"nozzle_temper":220,"bed_temper":60,"bed_target_temper":60,"chamber_temper":5,
+		"ams":{"tray_now":"1","ams_exist_bits":"1","tray_exist_bits":"3","ams":[{"id":"0","humidity_raw":"30","tray":[{"id":"0","tray_type":"PLA","tray_color":"FF0000FF","remain":80},{"id":"1","tray_type":"PETG","tray_color":"00FF00FF","remain":50},{"id":"2"},{"id":"3"}]}]}}}`))
+	if !f.whole() {
+		t.Fatal("that was everything")
+	}
+	f.add([]byte(`{"print":{"mc_percent":11,"ams":{"ams":[{"id":"0","tray":[{"id":"1","remain":49}]}]}}}`))
+	j := f.job(time.Now())
+	if j.percent != 11 || len(j.nozzles) != 1 || j.nozzles[0].now != 220 || j.chamber != nil || len(j.ams) != 1 || len(j.ams[0].slots) != 4 {
+		t.Fatalf("%+v", j)
+	}
+	if s := j.ams[0].slots; s[0].kind != "PLA" || s[1].kind != "PETG" || s[1].remain != 49 || !s[1].active || s[2].kind != "" {
+		t.Fatalf("%+v", s)
+	}
+	f.add([]byte(`{"print":{"ams":{"tray_exist_bits":"1"}}}`)) // the second spool comes out
+	if s := f.job(time.Now()).ams[0].slots; s[0].kind != "PLA" || s[1].kind != "" {
+		t.Fatalf("%+v", s)
+	}
+}

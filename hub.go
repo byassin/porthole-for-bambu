@@ -17,6 +17,7 @@ type hub struct {
 	uis     []*ui
 	tray    tray
 	leaving bool
+	guest   *installer // this is only the installer: it touches no settings
 
 	found    []printer
 	scanned  bool
@@ -50,6 +51,9 @@ func (h *hub) option(f func(*settings)) {
 
 // store saves everything. Call with the lock held.
 func (h *hub) store() {
+	if h.guest != nil {
+		return
+	}
 	if len(h.uis) > 0 {
 		h.set.Widgets = nil
 		for _, u := range h.uis {

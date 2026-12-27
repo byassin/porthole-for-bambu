@@ -22,19 +22,23 @@ func TestWatch(t *testing.T) {
 	ctx, stop := context.WithTimeout(context.Background(), 8*time.Second)
 	defer stop()
 	start, n := time.Now(), 0
+	shot, enough := 60, 100
+	if os.Getenv("PORTHOLE_PHOTOS") != "" { // one or two a second
+		shot, enough = 3, 8
+	}
 	err := watch(ctx, host, os.Getenv("PORTHOLE_CODE"), new(reel), func(p *picture) {
 		if n++; n == 1 {
 			t.Logf("first picture after %v, %v", time.Since(start), p.img.Rect)
 		}
-		if n == 60 {
+		if n == shot {
 			f, _ := os.Create(os.Getenv("PORTHOLE_PNG"))
 			png.Encode(f, p.img)
 			f.Close()
 			start = time.Now()
 		}
 	})
-	t.Logf("%d pictures, %.1f per second, ended with %v", n, float64(n-60)/time.Since(start).Seconds(), err)
-	if n < 100 {
+	t.Logf("%d pictures, %.1f per second, ended with %v", n, float64(n-shot)/time.Since(start).Seconds(), err)
+	if n < enough {
 		t.Fatal("too few pictures")
 	}
 	for _, p := range scan(context.Background(), []string{host, "127.0.0.9"}) {

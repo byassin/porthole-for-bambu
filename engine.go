@@ -24,7 +24,17 @@ const (
 )
 
 // A picture older than this isn't live, whatever the connection claims.
-const picFresh = 3 * time.Second
+const (
+	videoFresh  = 3 * time.Second
+	stillsFresh = 8 * time.Second // one or two a second at best, and Wi-Fi inside a printer
+)
+
+func (v view) fresh() time.Duration {
+	if v.stills {
+		return stillsFresh
+	}
+	return videoFresh
+}
 
 // engine follows one printer: it keeps the picture coming while anyone
 // watches, listens to the print, and says what's wrong when it can't.
@@ -69,13 +79,15 @@ type view struct {
 	picAt time.Time
 	job   job
 	t     target
+
+	stills bool // the printer sends photos, not video
 }
 
 func (e *engine) view() view {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.ring.drawn.Store(e.pic)
-	return view{phase: e.phase, tries: e.tries, pic: e.pic, picAt: e.picAt, job: e.job, t: e.t}
+	return view{phase: e.phase, tries: e.tries, pic: e.pic, picAt: e.picAt, job: e.job, t: e.t, stills: e.ring.stills.Load()}
 }
 
 func (e *engine) target() target {

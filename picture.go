@@ -18,6 +18,7 @@ type reel struct {
 
 	latest, drawn atomic.Pointer[picture] // these stay out of the way
 	unseen        atomic.Bool             // nobody is looking: decode, but skip the colours
+	stills        atomic.Bool             // this printer sends photos, not video
 }
 
 func (r *reel) take(w, h int) *picture {

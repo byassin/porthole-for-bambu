@@ -15,8 +15,13 @@ set="$data/settings.json"
 mkdir -p "$data"
 echo '{"widgets":[{"printer":"","size":1,"place":[60,40],"width":400}]}' > "$set"
 at() { python3 -c "import json,sys; s=json.load(open(sys.argv[1])); print([(w.get('place'),w.get('width'),w.get('size')) for w in s['widgets']])" "$set"; }
-app="out/Porthole for Bambu/Porthole for Bambu.app"
 shot() { screencapture -x "out/$1.png"; }
+hdiutil attach out/Porthole-for-Bambu.dmg | tail -1; open "/Volumes/Porthole for Bambu"; sleep 4; shot dmg
+osascript -e 'tell application "Finder" to close every window'
+cp -R "/Volumes/Porthole for Bambu/Porthole for Bambu.app" /Applications/
+hdiutil detach "/Volumes/Porthole for Bambu"
+app="/Applications/Porthole for Bambu.app"
+codesign --verify --deep --strict "$app" || failed=1
 hand() { out/hand "$@"; sleep 1; }
 { hand screen "${SCREEN:-1024}"; system_profiler SPDisplaysDataType | tail -12; } 2>&1 | tee out/screen.log
 open "$app"; sleep 6; shot 01

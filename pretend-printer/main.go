@@ -1,5 +1,7 @@
 // A pretend X2D: RTSPS on 322 with digest login and a printer-style certificate,
 // built from the published description of a real X2D, and a status feed on 8883.
+// With -photos it is a P1S instead: JPEG photos on 6000, and a status feed that
+// sends only what changes unless it is asked for everything.
 // The file named by -ctl (JSON) changes the report while it runs; "freeze" stops the picture.
 package main
 
@@ -74,6 +76,7 @@ func main() {
 	file := flag.String("h264", "", "")
 	serial := flag.String("serial", "FAKEX2D00000001", "")
 	off := flag.Bool("off", false, "camera switch off")
+	flag.StringVar(&photoFiles, "photos", "", "JPEG files, as a pattern")
 	flag.StringVar(&ctlFile, "ctl", "", "")
 	flag.Parse()
 	c := &tls.Config{Certificates: []tls.Certificate{cert(*serial)}}
@@ -85,6 +88,9 @@ func main() {
 	if *off {
 		log.Print("camera switch off")
 		select {}
+	}
+	if photoFiles != "" {
+		photos(*addr, *code, c)
 	}
 	h := &srv{code: *code}
 	h.s = &gortsplib.Server{Handler: h, RTSPAddress: *addr + ":322", TLSConfig: c, AuthMethods: []auth.VerifyMethod{auth.VerifyMethodDigestMD5}}

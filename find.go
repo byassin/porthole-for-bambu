@@ -14,7 +14,6 @@ import (
 type printer struct {
 	ip     string
 	serial string // the name on the printer's own certificate
-	camera bool   // the camera port is open
 }
 
 // findPrinters knocks on the two Bambu ports of every address on this PC's own
@@ -60,7 +59,7 @@ func probe(ctx context.Context, host string) (printer, bool) {
 	if a == "" {
 		a = b
 	}
-	return printer{ip: host, serial: a, camera: cam}, true
+	return printer{ip: host, serial: a}, true
 }
 
 // bambuPort reports whether a Bambu Lab device answers there, and its serial number.

@@ -28,7 +28,7 @@ func trimmed(s string) string { return strings.TrimSpace(s) }
 func status(v view, stale time.Duration) (string, rgba) {
 	switch v.phase {
 	case phaseLive:
-		if stale < picFresh {
+		if stale < v.fresh() {
 			return "Live", leaf
 		}
 		return "Frozen", amber
@@ -51,7 +51,7 @@ func (u *ui) badge(gtx layout.Context, v sight, stale time.Duration) {
 	word, c := status(v.view, stale)
 	extra := ""
 	switch {
-	case v.pic != nil && stale >= picFresh:
+	case v.pic != nil && stale >= v.fresh():
 		extra = age(stale) + " old"
 		gtx.Execute(op.InvalidateCmd{At: gtx.Now.Add(time.Second)})
 	case v.tile.Size == small || u.full && !u.fullCards:
@@ -564,8 +564,16 @@ func (u *ui) heatCard(v sight) layout.Widget {
 				}
 				return row(gtx, layout.Rigid(u.icon("droplet", 12, sky)), hgap(4), layout.Rigid(u.label(12, fmt.Sprintf("%d%%", a.humidity), mist, medium)))
 			}, layout.Middle)), gap(11), layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				var line []layout.FlexChild
-				for _, s := range a.slots {
+				across := 4
+				if len(a.slots) > 8 {
+					across = 5
+				}
+				var lines, line []layout.FlexChild
+				for i, s := range a.slots {
+					if i > 0 && i%across == 0 {
+						full := line
+						lines, line = append(lines, layout.Rigid(func(gtx layout.Context) layout.Dimensions { return layout.Flex{}.Layout(gtx, full...) }), gap(12)), nil
+					}
 					line = append(line, layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 						gtx.Constraints.Min.X = gtx.Constraints.Max.X
 						kind, c, left := s.kind, paper, " "
@@ -579,7 +587,11 @@ func (u *ui) heatCard(v sight) layout.Widget {
 							layout.Rigid(u.label(13, kind, c, bold)), layout.Rigid(u.label(12, left, mist, medium)))
 					}))
 				}
-				return layout.Flex{}.Layout(gtx, line...)
+				for len(lines) > 0 && len(line) < across { // the last ones line up with those above
+					line = append(line, layout.Flexed(1, layout.Spacer{}.Layout))
+				}
+				lines = append(lines, layout.Rigid(func(gtx layout.Context) layout.Dimensions { return layout.Flex{}.Layout(gtx, line...) }))
+				return layout.Flex{Axis: layout.Vertical}.Layout(gtx, lines...)
 			}))
 		}
 		if len(kids) == 0 {
@@ -607,6 +619,12 @@ func (u *ui) helpCard(v sight) layout.Widget {
 		}
 		foot = "Porthole keeps looking and picks it up by itself."
 	case phaseBusy:
+		if v.stills {
+			title = "The printer sends no picture"
+			steps = []string{"On the printer, open Settings, then Camera Options, and turn on Video.", "Close the camera view in Bambu Studio or any other viewer."}
+			foot = "The printer answers, but no picture comes. Porthole keeps trying."
+			break
+		}
 		title = "The camera may be busy"
 		steps = []string{"Close the camera view in Bambu Studio or any other viewer.", "Still nothing? Turn LAN Only Liveview off and on again on the printer."}
 		foot = "The printer answers but sends no picture. It may only serve one viewer this way. Porthole keeps trying."
@@ -835,7 +853,7 @@ func (u *ui) setupCard(v sight) layout.Widget {
 		if known {
 			add(say(12.5, "Leave it empty to use the saved code.", mist))
 		} else {
-			add(say(12.5, "It's on the printer's screen, under Settings, Network.", mist))
+			add(say(12.5, "It's on the printer's screen, with its network settings.", mist))
 		}
 		note := u.hint
 		if note == "" && u.failed != nil {

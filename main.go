@@ -7,9 +7,15 @@ import (
 	"path/filepath"
 )
 
-const appName = "Porthole for Bambu"
+const (
+	appName = "Porthole for Bambu"
+	version = "3.4"
+)
 
 func main() {
+	if openInstaller() {
+		return
+	}
 	if alreadyOpen() {
 		return
 	}
