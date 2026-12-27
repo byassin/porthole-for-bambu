@@ -1,138 +1,303 @@
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
+#import <ImageIO/ImageIO.h>
+#import <QuartzCore/QuartzCore.h>
 #import <Security/Security.h>
 #import <UserNotifications/UserNotifications.h>
 #import <VideoToolbox/VideoToolbox.h>
-#import <objc/runtime.h>
-#import <os/lock.h>
 
 #include "mac_darwin.h"
 #include "_cgo_export.h"
 
-static __weak NSWindow *theWindow;
-
-static struct {
-	os_unfair_lock lock;
-	int hidden, placed, x, y, w, h;
-} seen = {OS_UNFAIR_LOCK_INIT};
-
 static void onMain(dispatch_block_t f) { dispatch_async(dispatch_get_main_queue(), f); }
 
-// ---- The window
+// ---- The windows
 
-static void show(void) {
-	NSWindow *w = theWindow;
-	[NSApp unhide:nil];
+static CGFloat top(void) { return NSMaxY(NSScreen.screens.firstObject.frame); } // the Mac counts from the bottom
+
+static int mods(NSEvent *e) {
+	NSEventModifierFlags f = e.modifierFlags;
+	return (f & NSEventModifierFlagShift ? 1 : 0) | (f & NSEventModifierFlagControl ? 2 : 0) |
+		(f & NSEventModifierFlagOption ? 4 : 0) | (f & NSEventModifierFlagCommand ? 8 : 0);
+}
+
+enum { moved, left, pressed, released };
+
+@interface PortholeWindow : NSWindow <NSWindowDelegate>
+@end
+
+@interface PortholeView : NSView
+@end
+
+static uintptr_t idOf(NSWindow *w) { return (uintptr_t)(__bridge void *)w; }
+static PortholeWindow *of(uintptr_t w) { return (__bridge PortholeWindow *)(void *)w; }
+
+@implementation PortholeWindow
+- (BOOL)canBecomeKeyWindow { return YES; }
+- (BOOL)canBecomeMainWindow { return YES; }
+- (NSRect)constrainFrameRect:(NSRect)r toScreen:(NSScreen *)s { return r; }
+- (void)performClose:(id)sender { goClose(idOf(self)); }
+- (void)performMiniaturize:(id)sender { [self miniaturize:sender]; }
+- (BOOL)validateMenuItem:(NSMenuItem *)i { return YES; }
+- (void)windowDidBecomeKey:(NSNotification *)n { goFocus(idOf(self), 1); }
+- (void)windowDidResignKey:(NSNotification *)n { goFocus(idOf(self), 0); }
+- (void)windowDidMiniaturize:(NSNotification *)n { goShown(idOf(self), 0); }
+- (void)windowDidDeminiaturize:(NSNotification *)n { goShown(idOf(self), 1); }
+- (void)windowDidChangeBackingProperties:(NSNotification *)n { goScale(idOf(self)); }
+@end
+
+@implementation PortholeView
+- (BOOL)acceptsFirstResponder { return YES; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)e { return YES; }
+- (BOOL)mouseDownCanMoveWindow { return NO; }
+- (void)updateTrackingAreas {
+	[super updateTrackingAreas];
+	if (self.trackingAreas.count) return;
+	[self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect
+		options:NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect
+		owner:self userInfo:nil]];
+}
+- (void)tell:(int)kind event:(NSEvent *)e button:(int)b {
+	// Where it was then, which on a busy Mac isn't where the mouse is by now.
+	NSPoint p = kind == left ? [self.window convertPointFromScreen:NSEvent.mouseLocation] : e.locationInWindow;
+	goMouse(idOf(self.window), kind, p.x, self.window.frame.size.height - p.y, b, mods(e));
+}
+- (void)mouseEntered:(NSEvent *)e { [self tell:moved event:e button:0]; }
+- (void)mouseMoved:(NSEvent *)e { [self tell:moved event:e button:0]; }
+- (void)mouseDragged:(NSEvent *)e { [self tell:moved event:e button:0]; }
+- (void)rightMouseDragged:(NSEvent *)e { [self tell:moved event:e button:1]; }
+- (void)otherMouseDragged:(NSEvent *)e { [self tell:moved event:e button:2]; }
+- (void)mouseExited:(NSEvent *)e { [self tell:left event:e button:0]; }
+- (void)mouseDown:(NSEvent *)e { [self tell:pressed event:e button:0]; }
+- (void)mouseUp:(NSEvent *)e { [self tell:released event:e button:0]; }
+- (void)rightMouseDown:(NSEvent *)e { [self tell:pressed event:e button:1]; }
+- (void)rightMouseUp:(NSEvent *)e { [self tell:released event:e button:1]; }
+- (void)otherMouseDown:(NSEvent *)e { [self tell:pressed event:e button:2]; }
+- (void)otherMouseUp:(NSEvent *)e { [self tell:released event:e button:2]; }
+- (void)scroll:(CGFloat)by event:(NSEvent *)e {
+	NSPoint p = [self convertPoint:e.locationInWindow fromView:nil];
+	goScroll(idOf(self.window), p.x, self.bounds.size.height - p.y, by, mods(e));
+}
+- (void)scrollWheel:(NSEvent *)e {
+	if (e.scrollingDeltaY == 0 || e.momentumPhase != NSEventPhaseNone) return;
+	CGFloat d = e.scrollingDeltaY;
+	// One notch of a wheel is a step; a finger on glass goes in small ones.
+	[self scroll:e.hasPreciseScrollingDeltas ? -d * 1.5 : (d > 0 ? -80 : 80) event:e];
+}
+- (void)magnifyWithEvent:(NSEvent *)e { [self scroll:-e.magnification * 360 event:e]; }
+- (void)key:(NSEvent *)e down:(int)down {
+	NSString *plain = e.charactersIgnoringModifiers, *text = e.characters;
+	int c = plain.length ? [plain characterAtIndex:0] : 0;
+	BOOL types = down && !(e.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) && text.length;
+	if (types) {
+		unichar t = [text characterAtIndex:0];
+		types = t >= 0x20 && t != 0x7F && !(t >= 0xF700 && t <= 0xF8FF); // arrows and the like aren't words
+	}
+	goKey(idOf(self.window), e.keyCode, c, mods(e), down, types ? (char *)text.UTF8String : NULL);
+}
+- (void)keyDown:(NSEvent *)e { [self key:e down:1]; }
+- (void)keyUp:(NSEvent *)e { [self key:e down:0]; }
+- (BOOL)performKeyEquivalent:(NSEvent *)e {
+	NSString *c = e.charactersIgnoringModifiers.lowercaseString;
+	if ((e.modifierFlags & NSEventModifierFlagCommand) && c.length == 1 && [@"acvxz" containsString:c]) {
+		[self key:e down:1];
+		return YES;
+	}
+	return [super performKeyEquivalent:e];
+}
+@end
+
+static NSMutableArray<PortholeWindow *> *windows; // keeps them alive
+
+static NSRect rect(double x, double y, double w, double h) { return NSMakeRect(x, top() - y - h, w, h); }
+
+uintptr_t macWindow(double x, double y, int placed, int onTop) {
+	if (windows == nil) windows = [NSMutableArray new];
+	if (!placed) {
+		NSRect v = NSScreen.mainScreen.visibleFrame;
+		x = NSMidX(v), y = top() - NSMidY(v);
+	}
+	PortholeWindow *w = [[PortholeWindow alloc] initWithContentRect:rect(x, y, 1, 1)
+		styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskMiniaturizable backing:NSBackingStoreBuffered defer:NO];
+	w.releasedWhenClosed = NO;
+	w.title = @"Porthole for Bambu";
+	w.opaque = NO;
+	w.backgroundColor = NSColor.clearColor;
+	w.hasShadow = NO; // it's in the picture
+	w.animationBehavior = NSWindowAnimationBehaviorNone;
+	w.delegate = w;
+	PortholeView *v = [PortholeView new];
+	v.wantsLayer = YES;
+	v.layer.contentsGravity = kCAGravityTopLeft;
+	w.contentView = v;
+	[w makeFirstResponder:v];
+	[windows addObject:w];
+	macLevel(idOf(w), onTop, 0);
+	return idOf(w);
+}
+
+double macScale(uintptr_t win) { return of(win).backingScaleFactor; }
+
+void macScreen(uintptr_t win, double *r) {
+	NSWindow *w = of(win);
+	NSScreen *s = w.screen;
+	if (s == nil) { // beyond every edge: the nearest one
+		CGFloat best = CGFLOAT_MAX;
+		for (NSScreen *o in NSScreen.screens) {
+			CGFloat d = hypot(NSMidX(o.frame) - NSMidX(w.frame), NSMidY(o.frame) - NSMidY(w.frame));
+			if (d < best) best = d, s = o;
+		}
+	}
+	NSRect both[] = {s.frame, s.visibleFrame};
+	for (int i = 0; i < 2; i++, r += 4) {
+		r[0] = both[i].origin.x, r[1] = top() - NSMaxY(both[i]), r[2] = both[i].size.width, r[3] = both[i].size.height;
+	}
+}
+
+void macMouse(double *x, double *y) {
+	NSPoint p = NSEvent.mouseLocation;
+	*x = p.x, *y = top() - p.y;
+}
+
+void macMove(uintptr_t win, double x, double y) { [of(win) setFrameTopLeftPoint:NSMakePoint(x, top() - y)]; }
+
+void macCorner(uintptr_t win, double *x, double *y) {
+	NSRect f = of(win).frame;
+	*x = f.origin.x, *y = top() - NSMaxY(f);
+}
+
+int macUnderMouse(uintptr_t win) {
+	return [NSWindow windowNumberAtPoint:NSEvent.mouseLocation belowWindowWithWindowNumber:0] == of(win).windowNumber;
+}
+
+int macPicture(uintptr_t win, void *bgra, int w, int h, double scale, int place, double x, double y) {
+	NSWindow *me = of(win);
+	static CGColorSpaceRef space;
+	if (space == NULL) space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+	CFDataRef data = CFDataCreate(NULL, bgra, (CFIndex)w * h * 4);
+	if (data == NULL) return 0;
+	CGDataProviderRef from = CGDataProviderCreateWithCFData(data);
+	CGImageRef img = CGImageCreate(w, h, 8, 32, (size_t)w * 4, space,
+		(CGBitmapInfo)kCGBitmapByteOrder32Little | (CGBitmapInfo)kCGImageAlphaPremultipliedFirst, from, NULL, false, kCGRenderingIntentDefault);
+	CGDataProviderRelease(from);
+	CFRelease(data);
+	if (img == NULL) return 0;
+	[CATransaction begin];
+	CATransaction.disableActions = YES;
+	NSRect f = me.frame;
+	NSSize size = NSMakeSize(ceil(w / scale), ceil(h / scale));
+	if (!place) x = f.origin.x, y = top() - NSMaxY(f);
+	NSRect want = rect(x, y, size.width, size.height);
+	if (!NSEqualRects(want, f)) [me setFrame:want display:NO];
+	CALayer *l = me.contentView.layer;
+	l.contentsScale = scale;
+	l.contents = (__bridge id)img;
+	[CATransaction commit];
+	CGImageRelease(img);
+	return 1;
+}
+
+void macShow(uintptr_t win) {
+	NSWindow *w = of(win);
+	if (NSApp.hidden) [NSApp unhideWithoutActivation];
 	if (w.miniaturized) [w deminiaturize:nil];
 	[w makeKeyAndOrderFront:nil];
 	[NSApp activateIgnoringOtherApps:YES];
 }
 
-static BOOL reopen(id self, SEL _cmd, NSApplication *app, BOOL visible) {
-	show();
-	return NO;
+void macHide(uintptr_t win) {
+	[of(win) orderOut:nil];
+	for (NSWindow *w in windows) if (w.visible) return;
+	[NSApp hide:nil]; // the app that was in front before gets the keys back
 }
 
-void macAttach(uintptr_t view, int x, int y, int w, int h, int onTop) {
-	onMain(^{
-		NSWindow *win = ((__bridge NSView *)(void *)view).window;
-		if (win == nil) return;
-		theWindow = win;
-		win.releasedWhenClosed = NO;
-		win.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
-		win.titlebarAppearsTransparent = YES;
-		win.backgroundColor = [NSColor colorWithSRGBRed:0x0A / 255.0 green:0x0D / 255.0 blue:0x10 / 255.0 alpha:1];
-		if (w >= 200 && h >= 150) {
-			NSRect r = NSMakeRect(x, y, w, h);
-			for (NSScreen *s in NSScreen.screens) {
-				if (NSIntersectsRect(s.visibleFrame, r)) { // only if that screen is still there
-					[win setFrame:r display:YES];
-					break;
-				}
-			}
+void macMinimise(uintptr_t win) { [of(win) miniaturize:nil]; }
+
+void macClose(uintptr_t win) {
+	PortholeWindow *w = of(win);
+	w.delegate = nil;
+	[w close];
+	[windows removeObject:w];
+}
+
+void macLevel(uintptr_t win, int onTop, int full) {
+	PortholeWindow *w = of(win);
+	w.level = full ? NSMainMenuWindowLevel + 1 : onTop ? NSFloatingWindowLevel : NSNormalWindowLevel;
+	// On top means over another app's full screen, too.
+	w.collectionBehavior = onTop && !full ? NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary
+		: NSWindowCollectionBehaviorManaged | NSWindowCollectionBehaviorParticipatesInCycle;
+}
+
+void macIgnore(uintptr_t win, int on) { of(win).ignoresMouseEvents = on; }
+
+void macCursor(int which) {
+	NSCursor *c = NSCursor.arrowCursor;
+	SEL corner = NULL;
+	switch (which) {
+	case 1: c = NSCursor.pointingHandCursor; break;
+	case 2: c = NSCursor.IBeamCursor; break;
+	case 3: c = NSCursor.openHandCursor; break;
+	case 10: case 11: c = NSCursor.resizeLeftRightCursor; break;
+	case 12: case 15: c = NSCursor.resizeUpDownCursor; break;
+	case 13: case 17: corner = NSSelectorFromString(@"_windowResizeNorthWestSouthEastCursor"); break;
+	case 14: case 16: corner = NSSelectorFromString(@"_windowResizeNorthEastSouthWestCursor"); break;
+	}
+	if (corner) { // the Mac draws these but only names them for itself
+		c = NSCursor.crosshairCursor;
+		if ([NSCursor respondsToSelector:corner]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+			id got = [NSCursor performSelector:corner];
+#pragma clang diagnostic pop
+			if ([got isKindOfClass:NSCursor.class]) c = got;
 		}
-		if (onTop) win.level = NSFloatingWindowLevel;
-
-		// Clicking the Dock icon brings a closed window back.
-		id d = NSApp.delegate;
-		if (d != nil) {
-			class_addMethod([d class], @selector(applicationShouldHandleReopen:hasVisibleWindows:), (IMP)reopen, "c@:@c");
-			[NSApp setDelegate:nil];
-			[NSApp setDelegate:d];
-		}
-		[NSNotificationCenter.defaultCenter addObserverForName:NSApplicationWillTerminateNotification object:nil queue:nil
-			usingBlock:^(NSNotification *n) { goLeaving(); }];
-	});
+	}
+	[c set];
 }
 
-void macWatch(void) {
-	onMain(^{
-		NSWindow *w = theWindow;
-		if (w == nil) return;
-		BOOL full = (w.styleMask & NSWindowStyleMaskFullScreen) != 0;
-		BOOL hidden = !w.visible || w.miniaturized || NSApp.hidden;
-		NSRect r = w.frame;
-		os_unfair_lock_lock(&seen.lock);
-		seen.hidden = hidden;
-		seen.placed = !hidden && !full;
-		if (seen.placed) {
-			seen.x = r.origin.x, seen.y = r.origin.y, seen.w = r.size.width, seen.h = r.size.height;
-		}
-		os_unfair_lock_unlock(&seen.lock);
-	});
+char *macPaste(void) {
+	NSString *s = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString];
+	return s ? strdup(s.UTF8String) : NULL;
 }
 
-int macHidden(void) {
-	os_unfair_lock_lock(&seen.lock);
-	int h = seen.hidden;
-	os_unfair_lock_unlock(&seen.lock);
-	return h;
+void macCopy(const char *s) {
+	NSPasteboard *p = NSPasteboard.generalPasteboard;
+	[p clearContents];
+	[p setString:@(s) forType:NSPasteboardTypeString];
 }
 
-int macPlace(int *x, int *y, int *w, int *h) {
-	os_unfair_lock_lock(&seen.lock);
-	int ok = seen.placed;
-	*x = seen.x, *y = seen.y, *w = seen.w, *h = seen.h;
-	os_unfair_lock_unlock(&seen.lock);
-	return ok;
+// ---- The wallpaper
+
+char *macWallpaperName(void) {
+	@autoreleasepool {
+		NSURL *u = [NSWorkspace.sharedWorkspace desktopImageURLForScreen:NSScreen.mainScreen ?: NSScreen.screens.firstObject];
+		NSString *p = u.path;
+		BOOL folder = NO;
+		if (p == nil || ![NSFileManager.defaultManager fileExistsAtPath:p isDirectory:&folder] || folder) return NULL;
+		// macOS would ask before letting us into these, which a blur isn't worth.
+		for (NSString *d in @[@"Desktop", @"Documents", @"Downloads", @"Pictures/Photos Library.photoslibrary", @"Library/Mobile Documents"])
+			if ([p hasPrefix:[NSHomeDirectory() stringByAppendingPathComponent:d]]) return NULL;
+		return strdup(p.UTF8String);
+	}
 }
 
-void macOnTop(int on) {
-	onMain(^{
-		theWindow.level = on ? NSFloatingWindowLevel : NSNormalWindowLevel;
-		theWindow.titlebarAppearsTransparent = YES; // full screen undoes this
-	});
-}
-
-void macShape(double ratio) {
-	onMain(^{
-		NSWindow *w = theWindow;
-		if (w == nil) return;
-		if (ratio <= 0) {
-			w.contentResizeIncrements = NSMakeSize(1, 1); // this also lets go of the shape
-			return;
-		}
-		w.contentAspectRatio = NSMakeSize(ratio, 1);
-		if (w.styleMask & NSWindowStyleMaskFullScreen) return;
-		NSSize now = w.contentView.frame.size;
-		CGFloat h = round(now.width / ratio);
-		if (fabs(h - now.height) < 1) return;
-		NSRect f = w.frame; // keep the top edge where it is
-		f.origin.y -= h - now.height;
-		f.size.height += h - now.height;
-		[w setFrame:f display:YES];
-	});
-}
-
-void macShow(void) { onMain(^{ show(); }); }
-
-void macHide(void) { onMain(^{ [theWindow orderOut:nil]; }); }
-
-void macToggle(void) {
-	onMain(^{
-		if (NSApp.active && theWindow.visible && !theWindow.miniaturized) [theWindow orderOut:nil];
-		else show();
-	});
+int macWallpaper(const char *path, uint8_t *rgba, int most, int *w, int *h) {
+	@autoreleasepool {
+		CGImageSourceRef s = CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:@(path)], NULL);
+		if (s == NULL) return 0;
+		CGImageRef img = CGImageSourceCreateThumbnailAtIndex(s, 0, (__bridge CFDictionaryRef)@{
+			(id)kCGImageSourceCreateThumbnailFromImageAlways: @YES, (id)kCGImageSourceThumbnailMaxPixelSize: @(most)});
+		CFRelease(s);
+		if (img == NULL) return 0;
+		*w = MIN(most, (int)CGImageGetWidth(img)), *h = MIN(most, (int)CGImageGetHeight(img));
+		CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+		CGContextRef c = CGBitmapContextCreate(rgba, *w, *h, 8, (size_t)most * 4, space, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+		CGColorSpaceRelease(space);
+		if (c) CGContextDrawImage(c, CGRectMake(0, 0, *w, *h), img);
+		if (c) CGContextRelease(c);
+		CGImageRelease(img);
+		return c != NULL;
+	}
 }
 
 int macActivateOther(void) {
@@ -149,13 +314,14 @@ int macActivateOther(void) {
 
 // ---- The menu bar
 
-@interface PortholeTray : NSObject <NSMenuDelegate, UNUserNotificationCenterDelegate>
+@interface PortholeTray : NSObject <NSApplicationDelegate, NSMenuDelegate, UNUserNotificationCenterDelegate>
 @property NSStatusItem *item;
 @property NSMenuItem *line, *lineGap, *alerts, *keep;
 @end
 
 @implementation PortholeTray
-- (void)open:(id)sender { show(); }
+- (void)open:(id)sender { goOpen(); }
+- (void)add:(id)sender { goAdd(); }
 - (void)flipAlerts:(id)sender { goFlip(2); }
 - (void)flipKeep:(id)sender { goFlip(3); }
 - (void)quit:(id)sender { goQuit(); }
@@ -164,13 +330,29 @@ int macActivateOther(void) {
 	self.alerts.state = (o & 1) ? NSControlStateValueOn : NSControlStateValueOff;
 	self.keep.state = (o & 2) ? NSControlStateValueOn : NSControlStateValueOff;
 }
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)a hasVisibleWindows:(BOOL)any {
+	goOpen();
+	return NO;
+}
+- (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)a { return NO; }
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)a {
+	goQuit(); // lets go of the cameras, then ends
+	return NSTerminateLater;
+}
+- (void)applicationDidHide:(NSNotification *)n { [self shown:0]; }
+- (void)applicationDidUnhide:(NSNotification *)n { [self shown:1]; }
+- (void)shown:(int)on {
+	for (NSWindow *w in windows.copy) if (!on || w.visible) goShown(idOf(w), on);
+}
+- (void)applicationDidChangeScreenParameters:(NSNotification *)n { goScreens(); }
+- (BOOL)applicationSupportsSecureRestorableState:(NSApplication *)a { return YES; }
 - (void)userNotificationCenter:(UNUserNotificationCenter *)c willPresentNotification:(UNNotification *)n
          withCompletionHandler:(void (^)(UNNotificationPresentationOptions))done {
 	done(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionList | UNNotificationPresentationOptionSound);
 }
 - (void)userNotificationCenter:(UNUserNotificationCenter *)c didReceiveNotificationResponse:(UNNotificationResponse *)r
          withCompletionHandler:(void (^)(void))done {
-	onMain(^{ show(); });
+	goOpen();
 	done();
 }
 @end
@@ -179,23 +361,68 @@ static PortholeTray *tray;
 static id awake;
 
 static OSStatus hotKey(EventHandlerCallRef next, EventRef e, void *data) {
-	macToggle();
+	goToggle();
 	return noErr;
 }
 
-// A small porthole, drawn as a template so macOS colours it for the menu bar.
+// The app's icon in one colour: a template, so macOS colours it for the menu bar.
 static NSImage *mark(void) {
 	NSImage *i = [NSImage imageWithSize:NSMakeSize(18, 18) flipped:NO drawingHandler:^BOOL(NSRect r) {
 		[NSColor.blackColor set];
-		NSBezierPath *ring = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(2, 2, 14, 14)];
-		ring.lineWidth = 1.6;
+		NSBezierPath *ring = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(1.75, 1.75, 14.5, 14.5)];
+		ring.lineWidth = 1.5;
 		[ring stroke];
-		[[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(5.4, 5.4, 7.2, 7.2)] fill];
+		NSBezierPath *head = [NSBezierPath bezierPath]; // the print head
+		[head moveToPoint:NSMakePoint(6, 15)];
+		[head lineToPoint:NSMakePoint(12, 15)];
+		[head lineToPoint:NSMakePoint(12, 11.5)];
+		[head lineToPoint:NSMakePoint(9.75, 8)];
+		[head lineToPoint:NSMakePoint(8.25, 8)];
+		[head lineToPoint:NSMakePoint(6, 11.5)];
+		[head closePath];
+		[head fill];
+		[[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(5, 5, 8, 2) xRadius:1 yRadius:1] fill]; // what it lays
 		return YES;
 	}];
 	i.template = YES;
 	return i;
 }
+
+void macMenu(uintptr_t win) {
+	[tray.item.menu popUpMenuPositioningItem:nil atLocation:NSEvent.mouseLocation inView:nil];
+}
+
+// The menus at the top of the screen, mostly for their keys.
+static NSMenu *bar(void) {
+	NSMenu *bar = [NSMenu new], *app = [NSMenu new], *win = [[NSMenu alloc] initWithTitle:@"Window"];
+	[app addItemWithTitle:@"About Porthole for Bambu" action:@selector(orderFrontStandardAboutPanel:) keyEquivalent:@""];
+	[app addItem:NSMenuItem.separatorItem];
+	[app addItemWithTitle:@"Hide Porthole for Bambu" action:@selector(hide:) keyEquivalent:@"h"];
+	[app addItem:NSMenuItem.separatorItem];
+	[app addItemWithTitle:@"Quit Porthole for Bambu" action:@selector(terminate:) keyEquivalent:@"q"];
+	[win addItemWithTitle:@"Add a widget" action:@selector(add:) keyEquivalent:@"n"].target = tray;
+	[win addItemWithTitle:@"Minimise" action:@selector(performMiniaturize:) keyEquivalent:@"m"];
+	[win addItemWithTitle:@"Close" action:@selector(performClose:) keyEquivalent:@"w"];
+	for (NSMenu *m in @[app, win]) {
+		NSMenuItem *i = [NSMenuItem new];
+		i.submenu = m;
+		[bar addItem:i];
+	}
+	return bar;
+}
+
+void macStart(void) {
+	[NSApplication sharedApplication];
+	NSApp.activationPolicy = NSApplicationActivationPolicyRegular;
+	NSApp.appearance = nil;
+	tray = [PortholeTray new];
+	NSApp.delegate = tray;
+	NSApp.mainMenu = bar();
+}
+
+void macRun(void) { [NSApp run]; }
+
+void macNudge(void) { onMain(^{ goCalls(); }); }
 
 static BOOL bundled(void) { return NSBundle.mainBundle.bundleIdentifier != nil; }
 
@@ -205,7 +432,6 @@ void macTray(void) {
 		awake = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
 			reason:@"Watching the print"];
 
-		tray = [PortholeTray new];
 		tray.item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
 		tray.item.button.image = mark();
 		tray.item.button.toolTip = @"Porthole for Bambu";
@@ -219,11 +445,13 @@ void macTray(void) {
 		tray.line.hidden = tray.lineGap.hidden = YES;
 		NSMenuItem *open = [m addItemWithTitle:@"Open Porthole" action:@selector(open:) keyEquivalent:@"p"];
 		open.keyEquivalentModifierMask = NSEventModifierFlagControl | NSEventModifierFlagOption;
+		NSMenuItem *add = [m addItemWithTitle:@"Add a widget" action:@selector(add:) keyEquivalent:@""];
+		[m addItem:NSMenuItem.separatorItem];
 		tray.alerts = [m addItemWithTitle:@"Print alerts" action:@selector(flipAlerts:) keyEquivalent:@""];
 		tray.keep = [m addItemWithTitle:@"Camera on while printing" action:@selector(flipKeep:) keyEquivalent:@""];
 		[m addItem:NSMenuItem.separatorItem];
 		NSMenuItem *quit = [m addItemWithTitle:@"Quit" action:@selector(quit:) keyEquivalent:@""];
-		open.target = tray.alerts.target = tray.keep.target = quit.target = tray;
+		open.target = add.target = tray.alerts.target = tray.keep.target = quit.target = tray;
 		tray.item.menu = m;
 
 		EventTypeSpec t = {kEventClassKeyboard, kEventHotKeyPressed};
@@ -258,7 +486,9 @@ void macNotify(const char *title, const char *body) {
 		UNMutableNotificationContent *n = [UNMutableNotificationContent new];
 		n.title = t, n.body = b, n.sound = UNNotificationSound.defaultSound;
 		[c addNotificationRequest:[UNNotificationRequest requestWithIdentifier:NSUUID.UUID.UUIDString content:n trigger:nil]
-			withCompletionHandler:nil];
+			withCompletionHandler:^(NSError *e) {
+				if (e) fprintf(stderr, "notification not shown: %s\n", e.localizedDescription.UTF8String);
+			}];
 	}];
 }
 
@@ -330,7 +560,7 @@ void *macDecoderNew(const uint8_t *sps, size_t spsLen, const uint8_t *pps, size_
 	return me;
 }
 
-int macDecode(void *d, const uint8_t *avcc, size_t n, macPicture *out) {
+int macDecode(void *d, const uint8_t *avcc, size_t n, macFrame *out) {
 	decoderState *me = d;
 	CMBlockBufferRef block = NULL;
 	CMSampleBufferRef sample = NULL;
@@ -359,7 +589,7 @@ int macDecode(void *d, const uint8_t *avcc, size_t n, macPicture *out) {
 	return 0;
 }
 
-void macPictureFree(macPicture *p) {
+void macPictureFree(macFrame *p) {
 	if (p->image == NULL) return;
 	CVPixelBufferUnlockBaseAddress(p->image, kCVPixelBufferLock_ReadOnly);
 	CVPixelBufferRelease(p->image);

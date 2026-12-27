@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build !windows && !darwin
 
 package main
 
@@ -15,7 +15,7 @@ import (
 	"gioui.org/unit"
 )
 
-// Away from Windows a widget is an ordinary window with a backdrop of its own.
+// On Linux, only used to develop, a widget is an ordinary window with a backdrop of its own.
 type nativeWindow struct {
 	mu  sync.Mutex
 	win *app.Window

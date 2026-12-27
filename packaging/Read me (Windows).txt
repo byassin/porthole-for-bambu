@@ -1,4 +1,4 @@
-PORTHOLE FOR BAMBU 3.3
+PORTHOLE FOR BAMBU 3.4
 Your Bambu Lab X2D as widgets on your desktop, with its live camera.
 
 START

@@ -44,7 +44,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with: { go-version: "1.26" }
-      - run: go vet -composites=false . && go test .
+      - run: go vet -composites=false . && go test -timeout 60s .
       - run: packaging/mac.sh
       - name: Try it on the pretend printer
         run: packaging/try-mac.sh
@@ -56,3 +56,18 @@ jobs:
             out/*.zip
             out/*.png
             out/*.log
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, mac]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { path: got }
+      - run: |
+          (cd got && mv windows/*.zip mac/*.zip . && sha256sum *.zip | tee SHA256SUMS.txt)
+          gh release create "$GITHUB_REF_NAME" got/*.zip got/SHA256SUMS.txt --title "Porthole for Bambu ${GITHUB_REF_NAME#v}" --notes-file "packaging/Release notes.md"
+        env:
+          GH_TOKEN: ${{ github.token }}

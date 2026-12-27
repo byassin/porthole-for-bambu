@@ -69,7 +69,7 @@ func (d *decoder) decode(avcc []byte, out func(*picture)) error {
 			return fmt.Errorf("%w (%d)", errNoDecoder, int(status))
 		}
 	}
-	var img C.macPicture
+	var img C.macFrame
 	b, n := bytesOf(slices)
 	if s := C.macDecode(d.state, b, n, &img); s != 0 {
 		return fmt.Errorf("decoding: %d", int(s))

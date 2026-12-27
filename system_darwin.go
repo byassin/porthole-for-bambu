@@ -2,7 +2,7 @@ package main
 
 /*
 #cgo CFLAGS: -fobjc-arc -fblocks -Wno-deprecated-declarations
-#cgo LDFLAGS: -framework AppKit -framework Carbon -framework Security -framework UserNotifications
+#cgo LDFLAGS: -framework AppKit -framework QuartzCore -framework ImageIO -framework Carbon -framework Security -framework UserNotifications
 #cgo LDFLAGS: -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreFoundation
 #include <stdlib.h>
 #include "mac_darwin.h"
@@ -14,31 +14,36 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"errors"
-	"log"
+	"image"
 	"os"
 	"path/filepath"
 	"sync"
 	"syscall"
-	"time"
 	"unsafe"
-
-	"gioui.org/app"
 )
 
 const (
-	trayWords     = "It keeps an eye on the print from the menu bar. Click the porthole up there to open it or quit."
-	closeWords    = "Closing the window leaves Porthole in the menu bar, so alerts keep working."
-	shortcutWords = "⌃⌥P opens Porthole from anywhere. Scroll to zoom, drag to move, double-click for full screen."
+	trayWords     = "It keeps an eye on the print from the menu bar. Click the porthole up there for more."
+	closeWords    = "Closing a widget only puts it away."
+	shortcutWords = "Click the picture to hide its buttons or bring them back. Scroll on it to zoom, double-click for full screen. ⌃⌥P shows or hides your widgets."
 	networkWords  = "If macOS asks, let Porthole find devices on your network. It's in System Settings, Privacy & Security, Local Network."
 
 	menuAlerts, menuKeep = 2, 3
 )
 
 // Access codes are locked with a key that lives in the Mac's Keychain.
-var sealer = sync.OnceValues(func() (cipher.AEAD, error) {
+var appKey = func() ([]byte, error) {
 	key := make([]byte, 32)
 	if C.macKey((*C.uint8_t)(unsafe.Pointer(&key[0])), 32) == 0 {
 		return nil, errors.New("the Keychain didn't give Porthole its key")
+	}
+	return key, nil
+}
+
+var sealer = sync.OnceValues(func() (cipher.AEAD, error) {
+	key, err := appKey()
+	if err != nil {
+		return nil, err
 	}
 	b, err := aes.NewCipher(key)
 	if err != nil {
@@ -86,55 +91,10 @@ func alreadyOpen() bool {
 
 func crashLog(f *os.File) { syscall.Dup2(int(f.Fd()), 2) }
 
-type nativeWindow struct{}
-
-func yes(b bool) C.int {
-	if b {
-		return 1
-	}
-	return 0
-}
-
-func (n *nativeWindow) attach(e app.ViewEvent, at []int, _, onTop bool) {
-	v, ok := e.(app.AppKitViewEvent)
-	if !ok || !v.Valid() {
-		return
-	}
-	if len(at) != 4 {
-		at = make([]int, 4)
-	}
-	C.macAttach(C.uintptr_t(v.View), C.int(at[0]), C.int(at[1]), C.int(at[2]), C.int(at[3]), yes(onTop))
-}
-
-func (n *nativeWindow) resettle() {} // macOS does it
-
-// hidden is as old as the last call, which is half a second.
-func (n *nativeWindow) hidden() bool {
-	C.macWatch()
-	return C.macHidden() != 0
-}
-
-func (n *nativeWindow) place() (at []int, max, ok bool) {
-	var x, y, w, h C.int
-	if C.macPlace(&x, &y, &w, &h) == 0 {
-		return nil, false, false
-	}
-	return []int{int(x), int(y), int(w), int(h)}, false, true
-}
-
-func (n *nativeWindow) canHide() bool      { return true }
-func (n *nativeWindow) setOnTop(on bool)   { C.macOnTop(yes(on)) }
-func (n *nativeWindow) setShape(r float32) { C.macShape(C.double(r)) }
-func (n *nativeWindow) show()              { C.macShow() }
-func (n *nativeWindow) hide()              { C.macHide() }
-func (n *nativeWindow) toggle()            { C.macToggle() }
-func (n *nativeWindow) close()             { log.Print("closed"); os.Exit(0) }
-
 type trayHooks struct {
-	open, toggle, quit func()
-	options            func() (alerts, keep bool)
-	flip               func(id int)
-	leaving            func()
+	open, toggle, add, quit func()
+	options                 func() (alerts, keep bool)
+	flip                    func(id int)
 }
 
 type tray struct{ last string }
@@ -171,8 +131,14 @@ func goFlip(id C.int) { go hooks.flip(int(id)) }
 //export goQuit
 func goQuit() { go hooks.quit() }
 
-//export goLeaving
-func goLeaving() { hooks.leaving(); time.Sleep(150 * time.Millisecond) }
+//export goOpen
+func goOpen() { go hooks.open() }
+
+//export goToggle
+func goToggle() { go hooks.toggle() }
+
+//export goAdd
+func goAdd() { go hooks.add() }
 
 //export goOptions
 func goOptions() (o C.int) {
@@ -184,4 +150,28 @@ func goOptions() (o C.int) {
 		o |= 2
 	}
 	return
+}
+
+// ---- The wallpaper
+
+func wallpaperName() string {
+	c := C.macWallpaperName()
+	if c == nil {
+		return "none"
+	}
+	defer C.free(unsafe.Pointer(c))
+	return C.GoString(c)
+}
+
+// wallpaper reads a small copy of it, only ever to blur it on this Mac.
+func wallpaper(name string) image.Image {
+	const most = 640
+	img := image.NewRGBA(image.Rect(0, 0, most, most))
+	c := C.CString(name)
+	defer C.free(unsafe.Pointer(c))
+	var w, h C.int
+	if C.macWallpaper(c, (*C.uint8_t)(unsafe.Pointer(&img.Pix[0])), most, &w, &h) == 0 {
+		return nil
+	}
+	return img.SubImage(image.Rect(0, 0, int(w), int(h)))
 }
