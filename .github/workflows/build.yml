@@ -68,8 +68,8 @@ jobs:
         with: { path: got }
       - run: |
           (cd got && mv windows/*.zip mac/*.zip . && sha256sum *.zip | tee SHA256SUMS.txt)
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
-            gh release create "$GITHUB_REF_NAME" --title "Porthole for Bambu ${GITHUB_REF_NAME#v}" --notes-file "packaging/Release notes.md"
+          about=(--title "Porthole for Bambu ${GITHUB_REF_NAME#v}" --notes-file "packaging/Release notes.md")
+          gh release edit "$GITHUB_REF_NAME" "${about[@]}" 2>/dev/null || gh release create "$GITHUB_REF_NAME" "${about[@]}"
           gh release upload "$GITHUB_REF_NAME" got/*.zip got/SHA256SUMS.txt --clobber
         env:
           GH_TOKEN: ${{ github.token }}
