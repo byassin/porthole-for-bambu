@@ -72,7 +72,7 @@ func (n *installer) input(gtx layout.Context, u *ui) {
 func (n *installer) card(u *ui) layout.Widget {
 	return func(gtx layout.Context) layout.Dimensions {
 		gtx.Constraints.Min.X = gtx.Constraints.Max.X
-		title, about, row, note, act := "Install Porthole", "Version "+version+". It needs no administrator.", "Desktop icon", "It opens from the Start menu too.", "Install"
+		title, about, row, note, act := "Install Porthole", "Version "+version, "Desktop icon", "It opens from the Start menu too.", "Install"
 		switch {
 		case n.done:
 			title, about, act = "Porthole is gone", "Thanks for trying it.", "Close"
