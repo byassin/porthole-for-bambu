@@ -8,9 +8,10 @@ import (
 	"slices"
 )
 
-// target is one printer: where it is, who it is, and the code that opens it.
+// target is one printer: where it is, who it is, the code that opens it, and
+// the keys that prove it's the one (see trust.go).
 type target struct {
-	host, serial, code string
+	host, serial, code, keys string
 }
 
 // same goes by serial number, since a router can hand out new addresses.
@@ -79,10 +80,11 @@ type saved struct {
 	Host   string `json:"printer"`
 	Serial string `json:"serial"`
 	Locked []byte `json:"code_locked"`
+	Keys   string `json:"certificate_keys,omitempty"`
 }
 
 func (s saved) open() target {
-	t := target{host: s.Host, serial: s.Serial}
+	t := target{host: s.Host, serial: s.Serial, keys: s.Keys}
 	if len(s.Locked) > 0 {
 		plain, err := unlock(s.Locked)
 		if err != nil {
@@ -94,7 +96,7 @@ func (s saved) open() target {
 }
 
 func (t target) close() saved {
-	s := saved{Host: t.host, Serial: t.serial}
+	s := saved{Host: t.host, Serial: t.serial, Keys: t.keys}
 	if t.code != "" {
 		locked, err := lock([]byte(t.code))
 		if err != nil {

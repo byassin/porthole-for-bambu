@@ -6,7 +6,7 @@ require (
 	gioui.org v0.10.3
 	github.com/AlexxIT/go2rtc v1.9.14
 	github.com/pion/rtp v1.10.0
-	golang.org/x/image v0.26.0
+	golang.org/x/image v0.49.0
 	golang.org/x/sys v0.51.0
 )
 
@@ -21,5 +21,5 @@ require (
 	github.com/sigurn/crc8 v0.0.0-20220107193325-2243fe600f9f // indirect
 	golang.org/x/exp/shiny v0.0.0-20250408133849-7e4ce0ab07d0 // indirect
 	golang.org/x/net v0.49.0 // indirect
-	golang.org/x/text v0.33.0 // indirect
+	golang.org/x/text v0.45.0 // indirect
 )

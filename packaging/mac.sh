@@ -21,5 +21,5 @@ done
 iconutil -c icns -o "$app/Resources/icon.icns" out/icon.iconset
 cp packaging/Licences.txt "$app/Resources/"
 codesign --force --sign - "out/Porthole for Bambu.app"
-python3 -m venv out/py && out/py/bin/pip -q install dmgbuild
+python3 -m venv out/py && out/py/bin/pip -q install --require-hashes -r packaging/dmg-tools.pins
 out/py/bin/dmgbuild -s packaging/dmg.py -D app="out/Porthole for Bambu.app" -D icon="$app/Resources/icon.icns" "Porthole for Bambu" out/Porthole-for-Bambu.dmg

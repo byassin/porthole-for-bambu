@@ -4,13 +4,11 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"image/draw"
 	"image/jpeg"
 	"io"
-	"net"
 	"time"
 )
 
@@ -19,19 +17,18 @@ import (
 
 const maxPhoto = 8 << 20
 
-func photos(ctx context.Context, host, code string, ring *reel, show func(*picture)) error {
-	raw, err := (&net.Dialer{Timeout: 4 * time.Second}).DialContext(ctx, "tcp", net.JoinHostPort(host, stillsPort))
-	if err != nil {
+func photos(ctx context.Context, t target, ring *reel, show func(*picture)) error {
+	c, err := dialKnown(ctx, t, stillsPort)
+	if nobody(err) {
 		return errAway
 	}
-	defer raw.Close()
-	defer context.AfterFunc(ctx, func() { raw.Close() })()
-	c := tls.Client(raw, &tls.Config{InsecureSkipVerify: true}) // Bambu's own certificate, see find.go
-	c.SetDeadline(time.Now().Add(10 * time.Second))
-	if err := c.HandshakeContext(ctx); err != nil {
+	if err != nil {
 		return err
 	}
-	if _, err := c.Write(photoLogin(code)); err != nil {
+	defer c.NetConn().Close()
+	defer context.AfterFunc(ctx, func() { c.NetConn().Close() })()
+	c.SetDeadline(time.Now().Add(10 * time.Second))
+	if _, err := c.Write(photoLogin(t.code)); err != nil {
 		return err
 	}
 	r := bufio.NewReaderSize(c, 64<<10)
@@ -41,7 +38,7 @@ func photos(ctx context.Context, host, code string, ring *reel, show func(*pictu
 		if err != nil {
 			if first && ctx.Err() == nil {
 				// A wrong code gets no answer here, but the status feed gives one.
-				if s, _, err := signIn(ctx, host, code); errors.Is(err, errJobCode) {
+				if s, _, err := signIn(ctx, t); errors.Is(err, errJobCode) {
 					return errCode
 				} else if err == nil {
 					s.NetConn().Close()
@@ -52,6 +49,10 @@ func photos(ctx context.Context, host, code string, ring *reel, show func(*pictu
 		}
 		if ring.unseen.Load() {
 			show(nil)
+			continue
+		}
+		// A small file can claim to be a huge picture.
+		if c, err := jpeg.DecodeConfig(bytes.NewReader(data)); err != nil || !sane(c.Width, c.Height) {
 			continue
 		}
 		img, err := jpeg.Decode(bytes.NewReader(data))

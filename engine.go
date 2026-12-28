@@ -16,11 +16,12 @@ const (
 	phaseNone    phase = iota // no printer yet
 	phaseOpening              // connecting for the first time
 	phaseLive
-	phaseLost   // had a picture, or the printer said something odd
-	phaseSwitch // LAN Only Liveview is off
-	phaseAway   // printer off or gone from the network
-	phaseBusy   // it answers, but another viewer seems to have the camera
-	phaseCode   // the printer says no to the code
+	phaseLost     // had a picture, or the printer said something odd
+	phaseSwitch   // LAN Only Liveview is off
+	phaseAway     // printer off or gone from the network
+	phaseBusy     // it answers, but another viewer seems to have the camera
+	phaseCode     // the printer says no to the code
+	phaseStranger // something says it's the printer, with another certificate
 )
 
 // A picture older than this isn't live, whatever the connection claims.
@@ -52,6 +53,9 @@ type engine struct {
 	eyes   int  // widgets that can be seen and show the camera
 	wanted bool // the camera should be connected
 	trial  func(error)
+	claim  printer // who a phaseStranger is about
+
+	meeting sync.Mutex // held while getting to know the printer
 
 	ring              reel
 	life              context.Context
@@ -79,6 +83,7 @@ type view struct {
 	picAt time.Time
 	job   job
 	t     target
+	claim printer
 
 	stills bool // the printer sends photos, not video
 }
@@ -87,7 +92,7 @@ func (e *engine) view() view {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.ring.drawn.Store(e.pic)
-	return view{phase: e.phase, tries: e.tries, pic: e.pic, picAt: e.picAt, job: e.job, t: e.t, stills: e.ring.stills.Load()}
+	return view{phase: e.phase, tries: e.tries, pic: e.pic, picAt: e.picAt, job: e.job, t: e.t, claim: e.claim, stills: e.ring.stills.Load()}
 }
 
 func (e *engine) target() target {
@@ -182,20 +187,13 @@ func (e *engine) watchSafely(ctx context.Context, t target, show func(*picture))
 			err = fmt.Errorf("internal error: %v", p)
 		}
 	}()
-	return watch(ctx, t.host, t.code, &e.ring, show)
+	return watch(ctx, t, &e.ring, show)
 }
 
 func (e *engine) look(ctx context.Context, t target) {
 	log.Printf("connecting to %s", t.host)
-	if t.serial == "" { // typed address: learn who it is, to find it again if it moves
-		if _, t.serial = bambuPort(ctx, t.host, "8883"); t.serial != "" {
-			e.change(func() { e.t.serial = t.serial })
-			e.hub.learnt(e, t)
-			poke(e.jobWake)
-		}
-	}
 	first := true
-	err := e.watchSafely(ctx, t, func(p *picture) {
+	show := func(p *picture) {
 		if p == nil { // decoded, but nobody is looking
 			e.mu.Lock()
 			e.picAt = time.Now()
@@ -215,7 +213,11 @@ func (e *engine) look(ctx context.Context, t target) {
 		if tell != nil {
 			tell(nil)
 		}
-	})
+	}
+	t, err := e.introduce(ctx)
+	if err == nil {
+		err = e.watchSafely(ctx, t, show)
+	}
 	if ctx.Err() != nil {
 		return // our own doing
 	}
@@ -228,6 +230,9 @@ func (e *engine) look(ctx context.Context, t target) {
 		tell(err)
 		return
 	}
+	if errors.Is(err, errStranger) {
+		err = e.doubt(ctx, t)
+	}
 	var pause time.Duration
 	e.change(func() {
 		e.tries++
@@ -238,7 +243,9 @@ func (e *engine) look(ctx context.Context, t target) {
 			e.phase, pause = phaseCode, 30*time.Second
 		case errors.Is(err, errSwitch):
 			e.phase, pause = phaseSwitch, 3*time.Second
-		case errors.Is(err, errAway):
+		case errors.Is(err, errStranger):
+			pause = 10 * time.Second // its owner is being asked
+		case errors.Is(err, errAway), errors.Is(err, errOther):
 			e.phase, pause = phaseAway, 5*time.Second
 		default:
 			switch {
@@ -250,16 +257,28 @@ func (e *engine) look(ctx context.Context, t target) {
 			pause = min(time.Duration(1<<min(e.tries, 4))*time.Second/2, 8*time.Second)
 		}
 	})
-	// The router may have given the printer a new address: look for its serial number.
-	if errors.Is(err, errAway) && t.serial != "" {
+	// The router may have given the printer a new address: look for its serial
+	// number, and follow it only if its certificate is the same too.
+	if (errors.Is(err, errAway) || errors.Is(err, errOther)) && t.serial != "" {
+		var claim printer
 		for _, p := range findPrinters(ctx) {
-			if p.serial == t.serial && p.ip != t.host && ctx.Err() == nil {
-				log.Printf("printer moved to %s", p.ip)
-				t.host = p.ip
-				e.change(func() { e.t.host = p.ip })
-				e.hub.learnt(e, t)
-				poke(e.jobWake)
-				return
+			if p.serial != t.serial || p.ip == t.host || ctx.Err() != nil {
+				continue
+			}
+			if !knows(t.keys, p.keys) {
+				claim = p
+				continue
+			}
+			log.Printf("printer moved to %s", p.ip)
+			t.host = p.ip
+			e.change(func() { e.t.host = p.ip })
+			e.hub.learnt(e, t)
+			poke(e.jobWake)
+			return
+		}
+		if claim.ip != "" && ctx.Err() == nil {
+			if p, err := meet(ctx, claim.ip); err == nil && p.serial == t.serial {
+				e.wonder(p)
 			}
 		}
 	}

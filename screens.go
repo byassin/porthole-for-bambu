@@ -40,6 +40,8 @@ func status(v view, stale time.Duration) (string, rgba) {
 		return "Offline", coral
 	case phaseBusy:
 		return "Camera busy", amber
+	case phaseStranger:
+		return "Is this yours?", amber
 	}
 	return "Reconnecting", amber
 }
@@ -353,6 +355,8 @@ func (u *ui) waiting(gtx layout.Context, v sight) {
 		name = "wifi-off"
 	case phaseBusy:
 		name = "eye"
+	case phaseStranger:
+		name = "lock"
 	default:
 		words = "Connecting to your printer"
 	}
@@ -628,6 +632,10 @@ func (u *ui) helpCard(v sight) layout.Widget {
 		title = "The camera may be busy"
 		steps = []string{"Close the camera view in Bambu Studio or any other viewer.", "Still nothing? Turn LAN Only Liveview off and on again on the printer."}
 		foot = "The printer answers but sends no picture. It may only serve one viewer this way. Porthole keeps trying."
+	case phaseStranger:
+		title = "Is this your printer?"
+		steps = []string{"Check that your printer is on, and that its own screen shows the address " + v.claim.ip + ".", "Say yes only if you updated or reset it, or if it moved to a new address."}
+		foot = "Something at that address says it's your printer, but its certificate isn't one Porthole knows. Your access code hasn't been sent to it."
 	case phaseLost:
 		if v.tries < 3 && v.pic != nil {
 			return nil
@@ -647,6 +655,9 @@ func (u *ui) helpCard(v sight) layout.Widget {
 			}), gap(9))
 		}
 		kids = append(kids, gap(4), layout.Rigid(u.prose(13, foot, mist, normal, text.Start)), gap(16), layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			if v.phase == phaseStranger {
+				return row(gtx, layout.Flexed(1, u.button(&u.mineBtn, "Yes, it's mine", false)), hgap(9), layout.Flexed(1, u.button(&u.helpChangeBtn, "Change printer", false)))
+			}
 			return row(gtx, layout.Flexed(1, u.button(&u.retryBtn, "Try now", true)), hgap(9), layout.Flexed(1, u.button(&u.helpChangeBtn, "Change printer", false)))
 		}))
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...)
@@ -760,6 +771,10 @@ func sorry(err error) string {
 		return "The printer said no to that code. Codes change when the printer makes a new one, so copy it from its screen."
 	case errors.Is(err, errSwitch):
 		return "That printer's camera is off. On its screen: Settings, General, LAN Only Liveview."
+	case errors.Is(err, errOther):
+		return "That's a different printer from the one you used at this address before. If that's right, press the button again."
+	case errors.Is(err, errStranger):
+		return "That printer's certificate has changed, so your code wasn't sent. If you updated or reset the printer, press the button again."
 	case errors.Is(err, errAway):
 		return "That printer isn't answering. Is it on, and on this network?"
 	case errors.Is(err, errBusy):

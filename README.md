@@ -107,6 +107,7 @@ Porthole says what's wrong and what to check.
 - **The camera is switched off:** turn on **LAN Only Liveview** on the printer. On an A1 it's **Video**, in the camera options.
 - **The camera is busy:** the printer may show its camera to only one app at a time. Close the other one.
 - **The code doesn't work:** read it again on the printer's screen. It changes when you refresh it there.
+- **Porthole asks if it's your printer:** its certificate changed. Say yes if you just updated, reset or moved it. Otherwise look at the address on the printer's screen first.
 - **It worked before an update of the printer:** check that LAN Only Liveview is still on.
 
 If you open an issue, `porthole.log` helps. It's in `%APPDATA%\Porthole` on Windows
@@ -121,8 +122,16 @@ Porthole sends nothing to anyone. The access code stays on your computer, locked
 with Windows' own encryption, or with a key in your Mac's Keychain. The cards'
 glass is made from a blurred copy of your wallpaper, on your computer.
 
-The printer uses a certificate that Bambu Lab signs itself, so Porthole accepts it
-without checking who signed it. Use it on a network you trust.
+The code only goes to the printer you added. Bambu Lab signs its printers'
+certificates itself, so a computer can't check them like a website's. Porthole notes
+the printer's key when you add it, the way SSH does, and won't send your code to
+anything that can't prove it has that key, even at the same address with the same
+serial number. If the certificate changes, which can happen after you update or reset
+the printer, Porthole asks you first. That first time is the one it can't check, so
+add your printer on a network you trust.
+
+It reads the camera and the status report, and has no way to start, stop or change a
+print. The code for all this is in `trust.go`, if you want to check.
 
 ## How it works
 

@@ -27,7 +27,7 @@ type bench struct {
 func newBench(t *testing.T, w tile, size image.Point) *bench {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	h := newHub()
-	h.set.printers = []target{{"192.168.50.40", "S", "x"}}
+	h.set.printers = []target{{"192.168.50.40", "S", "x", ""}}
 	e := &engine{hub: h, t: h.set.printers[0], phase: phaseLive, job: sampleJob(), wake: make(chan struct{}, 1), jobWake: make(chan struct{}, 1)}
 	e.pic = &picture{image.NewRGBA(image.Rect(0, 0, 640, 480))}
 	u := newUI(h, w)

@@ -16,7 +16,12 @@ func TestWatch(t *testing.T) {
 	if host == "" {
 		t.Skip("no printer")
 	}
-	if err := watch(context.Background(), host, "wrong123", new(reel), func(*picture) {}); err != errCode {
+	p, err := meet(context.Background(), host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	to := target{host: host, serial: p.serial, keys: p.keys, code: "wrong123"}
+	if err := watch(context.Background(), to, new(reel), func(*picture) {}); err != errCode {
 		t.Fatalf("wrong code gave %v", err)
 	}
 	ctx, stop := context.WithTimeout(context.Background(), 8*time.Second)
@@ -26,7 +31,8 @@ func TestWatch(t *testing.T) {
 	if os.Getenv("PORTHOLE_PHOTOS") != "" { // one or two a second
 		shot, enough = 3, 8
 	}
-	err := watch(ctx, host, os.Getenv("PORTHOLE_CODE"), new(reel), func(p *picture) {
+	to.code = os.Getenv("PORTHOLE_CODE")
+	err = watch(ctx, to, new(reel), func(p *picture) {
 		if n++; n == 1 {
 			t.Logf("first picture after %v, %v", time.Since(start), p.img.Rect)
 		}

@@ -8,12 +8,15 @@ package main
 import (
 	"bytes"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"flag"
+	"fmt"
 	"log"
 	"math/big"
 	"os"
@@ -58,12 +61,15 @@ func (h *srv) OnPlay(c *gortsplib.ServerHandlerOnPlayCtx) (*base.Response, error
 }
 func (h *srv) OnSessionClose(*gortsplib.ServerHandlerOnSessionCloseCtx) { log.Print("viewer gone") }
 
-func cert(serial string) tls.Certificate {
+// cert makes a certificate with the same key every time, as a printer has. An
+// impostor knows the serial number, but not the key.
+func cert(serial string, impostor bool) tls.Certificate {
 	ck, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	ca := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "BBL Device CA N6-V2", Organization: []string{"BBL Technologies Co., Ltd"}}, NotAfter: time.Now().AddDate(9, 0, 0), IsCA: true, BasicConstraintsValid: true}
-	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	seed := sha256.Sum256(fmt.Append(nil, serial, impostor))
+	k := ed25519.NewKeyFromSeed(seed[:])
 	leaf := &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: serial}, NotAfter: time.Now().AddDate(9, 0, 0)}
-	der, err := x509.CreateCertificate(rand.Reader, leaf, ca, &k.PublicKey, ck)
+	der, err := x509.CreateCertificate(rand.Reader, leaf, ca, k.Public(), ck)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -78,8 +84,9 @@ func main() {
 	off := flag.Bool("off", false, "camera switch off")
 	flag.StringVar(&photoFiles, "photos", "", "JPEG files, as a pattern")
 	flag.StringVar(&ctlFile, "ctl", "", "")
+	impostor := flag.Bool("impostor", false, "say it's the printer with this serial number, with another key")
 	flag.Parse()
-	c := &tls.Config{Certificates: []tls.Certificate{cert(*serial)}}
+	c := &tls.Config{Certificates: []tls.Certificate{cert(*serial, *impostor)}}
 	l, err := tls.Listen("tcp", *addr+":8883", c)
 	if err != nil {
 		log.Fatal(err)

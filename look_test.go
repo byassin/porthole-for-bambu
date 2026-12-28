@@ -87,6 +87,8 @@ func TestLook(t *testing.T) {
 		{name: "add", tile: cam(large), free: room{right: 500, below: 800}, set: func(u *ui) { u.show(sheetAdd) }},
 		{name: "change", tile: cam(large), free: room{right: 500, below: 800}, set: func(u *ui) { u.change(false) }},
 		{name: "offline", tile: cam(large), phase: phaseAway},
+		{name: "stranger", tile: cam(large), phase: phaseStranger},
+		{name: "stranger-blind", tile: blind(large, 340), phase: phaseStranger},
 		{name: "switch", tile: cam(large), phase: phaseSwitch},
 		{name: "opening", tile: cam(large), phase: phaseOpening},
 		{name: "code", tile: cam(large), phase: phaseCode},
@@ -108,10 +110,10 @@ func TestLook(t *testing.T) {
 
 func lookShot(t testing.TB, s shot, still, wall *image.RGBA) *image.RGBA {
 	h := newHub()
-	h.set.printers = []target{{"192.168.50.40", "S", "x"}, {"192.168.50.41", "S2", "x"}}
+	h.set.printers = []target{{"192.168.50.40", "S", "x", ""}, {"192.168.50.41", "S2", "x", ""}}
 	e := &engine{hub: h, t: h.set.printers[0], phase: phaseLive, job: sampleJob(), wake: make(chan struct{}, 1), jobWake: make(chan struct{}, 1)}
 	if s.phase != 0 || s.name == "first" {
-		e.phase = s.phase
+		e.phase, e.claim = s.phase, printer{ip: "192.168.50.41"}
 	} else {
 		e.pic, e.picAt = &picture{still}, time.Now()
 	}
@@ -192,7 +194,7 @@ func BenchmarkFrame(b *testing.B) {
 	for _, hover := range []bool{false, true} {
 		b.Run(fmt.Sprint("hover ", hover), func(b *testing.B) {
 			h := newHub()
-			h.set.printers = []target{{"192.168.50.40", "S", "x"}}
+			h.set.printers = []target{{"192.168.50.40", "S", "x", ""}}
 			e := &engine{hub: h, t: h.set.printers[0], phase: phaseLive, job: sampleJob()}
 			u := newUI(h, tile{Printer: "S", Size: large, Width: 400})
 			u.eng.Store(e)

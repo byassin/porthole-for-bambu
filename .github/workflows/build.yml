@@ -12,8 +12,8 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with: { go-version: "1.26" }
       - run: go vet -unsafeptr=false -composites=false . && go test .
       - run: packaging/windows.sh
@@ -40,7 +40,7 @@ jobs:
           "$app" --uninstall --quiet
           if test -e "$LOCALAPPDATA/Programs/Porthole for Bambu" -o -e "$APPDATA/Microsoft/Windows/Start Menu/Programs/Porthole for Bambu.lnk"; then echo "still there"; exit 1; fi
       - if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: windows
           path: |
@@ -50,15 +50,15 @@ jobs:
   mac:
     runs-on: macos-26
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with: { go-version: "1.26" }
       - run: go vet -composites=false . && go test -timeout 60s .
       - run: packaging/mac.sh
       - name: Try it on the pretend printer
         run: packaging/try-mac.sh
       - if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: mac
           path: |
@@ -71,9 +71,11 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with: { path: got }
       - run: |
           (cd got && mv windows/*Setup.exe mac/*.dmg . && sha256sum *.exe *.dmg | tee SHA256SUMS.txt)
@@ -82,3 +84,9 @@ jobs:
           gh release upload "$GITHUB_REF_NAME" got/*.exe got/*.dmg got/SHA256SUMS.txt --clobber
         env:
           GH_TOKEN: ${{ github.token }}
+      - name: Sign a record of which code these were built from
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: |
+            got/*.exe
+            got/*.dmg

@@ -16,6 +16,7 @@ import (
 	"math"
 	"net"
 	"reflect"
+	"runtime/debug"
 	"slices"
 	"sort"
 	"strconv"
@@ -81,6 +82,12 @@ const (
 // feed keeps the whole report, since some messages carry only what changed.
 type feed struct{ all map[string]any }
 
+// Nothing real comes close to these. They only stop a report without end.
+const (
+	maxNames = 1000
+	maxItems = 64
+)
+
 func (f *feed) add(payload []byte) bool {
 	var m struct {
 		Print map[string]any `json:"print"`
@@ -116,7 +123,9 @@ func merge(into, from map[string]any, part bool) {
 				continue
 			}
 		}
-		into[k] = v
+		if _, ok := into[k]; ok || len(into) < maxNames {
+			into[k] = v
+		}
 	}
 }
 
@@ -134,7 +143,9 @@ func mergeList(old, news []any) []any {
 		m := x.(map[string]any)
 		i := slices.IndexFunc(old, func(o any) bool { return num(o.(map[string]any)["id"], -1) == num(m["id"], -2) })
 		if i < 0 {
-			old = append(old, m)
+			if len(old) < maxItems {
+				old = append(old, m)
+			}
 		} else {
 			merge(old[i].(map[string]any), m, true)
 		}
@@ -181,6 +192,13 @@ func list(v any) (out []map[string]any) {
 	return
 }
 
+func short(s string) string {
+	if r := []rune(s); len(r) > 200 {
+		return string(r[:200])
+	}
+	return s
+}
+
 func plain(v any) string { s, _ := v.(string); return strings.TrimSpace(s) }
 
 // packed splits a two-in-one temperature: target in the high half, current in the low.
@@ -191,8 +209,8 @@ func packed(v any) (heat, bool) {
 
 func (f *feed) job(now time.Time) job {
 	p := f.all
-	j := job{state: strings.ToUpper(plain(p["gcode_state"])), name: plain(p["subtask_name"]), at: now,
-		percent: max(0, min(100, num(p["mc_percent"], 0))), minutes: max(0, num(p["mc_remaining_time"], 0)),
+	j := job{state: strings.ToUpper(plain(p["gcode_state"])), name: short(plain(p["subtask_name"])), at: now,
+		percent: max(0, min(100, num(p["mc_percent"], 0))), minutes: max(0, min(100*24*60, num(p["mc_remaining_time"], 0))),
 		layer: num(p["layer_num"], 0), layers: num(p["total_layer_num"], 0)}
 
 	dev := dict(p["device"])
@@ -225,17 +243,23 @@ func (f *feed) job(now time.Time) job {
 	trays, haveTrays := bits(ams["tray_exist_bits"])
 	for _, u := range list(ams["ams"]) {
 		id := num(u["id"], 0)
+		if id < 0 || id > 255 || len(j.ams) == maxItems {
+			continue
+		}
 		if haveUnits && id < 4 && units>>id&1 == 0 {
 			continue
 		}
 		unit := amsUnit{id: id, humidity: num(u["humidity_raw"], -1)}
 		for _, t := range list(u["tray"]) {
 			n := num(t["id"], 0)
+			if n < 0 || n > 255 || len(unit.slots) == maxItems {
+				continue
+			}
 			where := id*4 + n
 			if id >= 128 { // the single-slot AMS HT
 				where = id
 			}
-			s := slot{kind: plain(t["tray_type"]), remain: num(t["remain"], -1), active: in == where}
+			s := slot{kind: short(plain(t["tray_type"])), remain: num(t["remain"], -1), active: in == where}
 			if c, err := hex.DecodeString(plain(t["tray_color"])); err == nil && len(c) == 4 && c[3] > 0 {
 				s.colour = color.NRGBA{c[0], c[1], c[2], 255}
 			}
@@ -251,6 +275,9 @@ func (f *feed) job(now time.Time) job {
 		j.problems = append(j.problems, fmt.Sprintf("%08X", n))
 	}
 	for _, h := range list(p["hms"]) {
+		if len(j.problems) == maxItems {
+			break
+		}
 		attr, code := num(h["attr"], 0), num(h["code"], 0)
 		if sev := code >> 16; attr > 0 && sev >= 1 && sev <= 3 { // 4 is only a tip
 			j.problems = append(j.problems, fmt.Sprintf("%08X%08X", attr, code))
@@ -263,30 +290,26 @@ var errJobCode = errors.New("access code refused")
 
 // signIn opens the status feed. Its answer is also the surest word on whether
 // the code is right.
-func signIn(ctx context.Context, host, code string) (*tls.Conn, *bufio.Reader, error) {
-	raw, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", net.JoinHostPort(host, "8883"))
+func signIn(ctx context.Context, t target) (*tls.Conn, *bufio.Reader, error) {
+	c, err := dialKnown(ctx, t, "8883")
 	if err != nil {
 		return nil, nil, err
 	}
 	good := false
 	defer func() {
 		if !good {
-			raw.Close()
+			c.NetConn().Close()
 		}
 	}()
-	defer context.AfterFunc(ctx, func() { raw.Close() })()
-	c := tls.Client(raw, &tls.Config{InsecureSkipVerify: true}) // Bambu's own certificate, see find.go
+	defer context.AfterFunc(ctx, func() { c.NetConn().Close() })()
 	c.SetDeadline(time.Now().Add(10 * time.Second))
-	if err := c.HandshakeContext(ctx); err != nil {
-		return nil, nil, err
-	}
 	r := bufio.NewReader(c)
 
 	id := make([]byte, 6)
 	rand.Read(id)
 	hello := append(str("MQTT"), 4, 0xC2, 0, keepAlive)
 	hello = append(hello, str("porthole-"+hex.EncodeToString(id))...)
-	hello = append(append(hello, str("bblp")...), str(code)...)
+	hello = append(append(hello, str("bblp")...), str(t.code)...)
 	if err := send(c, 0x10, hello); err != nil {
 		return nil, nil, err
 	}
@@ -309,7 +332,7 @@ func signIn(ctx context.Context, host, code string) (*tls.Conn, *bufio.Reader, e
 
 // follow reports what the printer is doing until ctx ends or the line drops.
 func follow(ctx context.Context, t target, tell func(job)) error {
-	c, r, err := signIn(ctx, t.host, t.code)
+	c, r, err := signIn(ctx, t)
 	if err != nil {
 		return err
 	}
@@ -407,6 +430,17 @@ func receive(r *bufio.Reader) (byte, []byte, error) {
 	return kind, body, err
 }
 
+// followSafely turns a crash over a report into one more reconnect.
+func followSafely(ctx context.Context, t target, tell func(job)) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			log.Printf("%v\n%s", p, debug.Stack())
+			err = fmt.Errorf("internal error: %v", p)
+		}
+	}()
+	return follow(ctx, t, tell)
+}
+
 // followJob keeps the print's progress coming beside the picture, hidden or
 // not, so alerts work. When it can't, the picture carries on alone.
 func (e *engine) followJob() {
@@ -416,21 +450,33 @@ func (e *engine) followJob() {
 		ctx, cancel := context.WithCancel(e.life)
 		e.mu.Lock()
 		e.jobCancel = cancel
-		t := e.t
+		t, new := e.t, e.trial != nil
 		e.mu.Unlock()
-		if t.host == "" || t.code == "" || t.serial == "" {
+		if t.host == "" || t.code == "" || new { // a new printer shows its picture first
 			wait(e.jobWake, time.Minute)
 			cancel()
 			continue
 		}
 		first := true
-		err := follow(ctx, t, func(j job) {
+		t, err := e.introduce(ctx)
+		if err == nil && t.serial == "" {
+			wait(e.jobWake, time.Minute)
+			cancel()
+			continue
+		}
+		hear := func(j job) {
 			if first {
 				log.Printf("print status: %s %d%% %d min, %d nozzles, %d AMS", j.state, j.percent, j.minutes, len(j.nozzles), len(j.ams))
 				first, fails, last = false, 0, ""
+				e.settled()
 			}
 			e.hear(ctx, j)
-		})
+		}
+		if err == nil {
+			if err = followSafely(ctx, t, hear); errors.Is(err, errStranger) {
+				err = e.doubt(ctx, t)
+			}
+		}
 		ours := ctx.Err() != nil
 		cancel()
 		if ours {

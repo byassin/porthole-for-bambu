@@ -91,7 +91,7 @@ func TestErrorTexts(t *testing.T) {
 }
 
 func TestPrinters(t *testing.T) {
-	a, b := target{"10.0.0.1", "A", "aaaa"}, target{"10.0.0.2", "B", "bbbb"}
+	a, b := target{"10.0.0.1", "A", "aaaa", ""}, target{"10.0.0.2", "B", "bbbb", ""}
 	var s settings
 	s.remember(a)
 	s.remember(b)
@@ -120,8 +120,8 @@ func home(t *testing.T) {
 func TestSettingsSurvive(t *testing.T) {
 	home(t)
 	var s settings
-	s.remember(target{"10.0.0.1", "A", "aaaa"})
-	s.remember(target{"10.0.0.2", "B", "bbbb"})
+	s.remember(target{"10.0.0.1", "A", "aaaa", "key1 key2"})
+	s.remember(target{"10.0.0.2", "B", "bbbb", ""})
 	s.Widgets = []tile{{Printer: "A", Size: small, Width: 500, OnTop: true, Place: []int{-40, 7}}, {Printer: "B", Size: large, Width: 340, Blind: true}}
 	s.KeepAlive = true
 	s.save()
@@ -147,7 +147,7 @@ func TestOldSettings(t *testing.T) {
 		os.WriteFile(filepath.Join(dataDir(), "settings.json"), []byte(old), 0o600)
 		for range 2 { // as it was, and once more after we've saved it our way
 			s := loadSettings()
-			if len(s.printers) == 0 || s.printers[0] != (target{"10.0.0.1", "A", "aaaa"}) || len(s.Widgets) != 1 || s.Widgets[0].Printer != "A" {
+			if len(s.printers) == 0 || s.printers[0] != (target{"10.0.0.1", "A", "aaaa", ""}) || len(s.Widgets) != 1 || s.Widgets[0].Printer != "A" {
 				t.Fatalf("%+v", s)
 			}
 			if two := strings.Contains(old, "on_top"); two && (len(s.printers) != 2 || !s.Widgets[0].OnTop || !slices.Equal(s.Widgets[0].Place, []int{300, 120})) {

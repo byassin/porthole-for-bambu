@@ -2,14 +2,15 @@ package main
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/url"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"syscall"
@@ -42,10 +43,10 @@ var (
 )
 
 // watch shows the camera until ctx ends or something breaks.
-func watch(ctx context.Context, host, code string, ring *reel, show func(*picture)) error {
+func watch(ctx context.Context, t target, ring *reel, show func(*picture)) error {
 	seen := false
-	err := stream(ctx, host, code, ring, func(p *picture) { seen = true; show(p) })
-	if seen || err == nil || errors.Is(err, errCode) || errors.Is(err, errSwitch) || errors.Is(err, errAway) || errors.Is(err, errNoDecoder) {
+	err := stream(ctx, t, ring, func(p *picture) { seen = true; show(p) })
+	if seen || err == nil || errors.Is(err, errCode) || errors.Is(err, errSwitch) || errors.Is(err, errAway) || errors.Is(err, errStranger) || errors.Is(err, errNoDecoder) {
 		return err
 	}
 	// The camera port answered but no picture came: usually another viewer has it.
@@ -53,54 +54,57 @@ func watch(ctx context.Context, host, code string, ring *reel, show func(*pictur
 }
 
 // whichCamera finds out how this printer shows its camera.
-func whichCamera(ctx context.Context, host string) (stills bool, err error) {
+func whichCamera(ctx context.Context, t target) (stills bool, err error) {
 	video, photos := make(chan error, 1), make(chan bool, 1)
 	go func() {
-		c, err := (&net.Dialer{Timeout: 4 * time.Second}).DialContext(ctx, "tcp", net.JoinHostPort(host, cameraPort))
-		if err != nil {
-			video <- err
-			return
-		}
-		defer c.Close()
-		// Some printers with the switch off do answer, only to hang up at once.
-		c.SetDeadline(time.Now().Add(5 * time.Second))
-		err = tls.Client(c, &tls.Config{InsecureSkipVerify: true}).HandshakeContext(ctx) // Bambu's own certificate, see find.go
-		if errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET) {
+		c, err := dialKnown(ctx, t, cameraPort)
+		switch { // some printers with the switch off do answer, only to hang up at once
+		case nobody(err):
+			video <- errAway
+		case errors.Is(err, io.EOF), errors.Is(err, syscall.ECONNRESET):
 			video <- errSwitch
-			return
+		case errors.Is(err, errStranger):
+			video <- err
+		default: // a slow one gets its chance below
+			video <- nil
 		}
-		video <- nil
+		if err == nil {
+			c.NetConn().Close()
+		}
 	}()
-	go func() { photos <- portOpen(ctx, net.JoinHostPort(host, stillsPort)) }()
+	go func() { photos <- portOpen(ctx, net.JoinHostPort(t.host, stillsPort)) }()
 	err = <-video
 	switch {
-	case err == nil:
-		return false, nil
+	case err == nil, errors.Is(err, errStranger):
+		return false, err
 	case <-photos:
 		return true, nil
-	case errors.Is(err, errSwitch), portOpen(ctx, net.JoinHostPort(host, "8883")):
+	case errors.Is(err, errSwitch), portOpen(ctx, net.JoinHostPort(t.host, "8883")):
 		return false, errSwitch
 	}
 	return false, errAway
 }
 
-func stream(ctx context.Context, host, code string, ring *reel, show func(*picture)) error {
-	addr := net.JoinHostPort(host, cameraPort)
-	stills, err := whichCamera(ctx, host)
+func stream(ctx context.Context, t target, ring *reel, show func(*picture)) error {
+	stills, err := whichCamera(ctx, t)
 	if err != nil {
 		return err
 	}
 	ring.stills.Store(stills)
 	if stills {
-		return photos(ctx, host, code, ring, show)
+		return photos(ctx, t, ring, show)
 	}
 
-	u := url.URL{Scheme: "rtsps", User: url.UserPassword("bblp", code), Host: addr, Path: "/streaming/live/1"}
-	conn := rtsp.NewClient(u.String())
-	conn.Timeout = 8
-	if err := conn.Dial(); err != nil {
+	// go2rtc would check no certificate at all, so it gets a line that is open
+	// already. It can't tell, and calls that being a server.
+	line, err := dialKnown(ctx, t, cameraPort)
+	if err != nil {
 		return err
 	}
+	conn := rtsp.NewServer(newTame(line))
+	conn.URL = &url.URL{Scheme: "rtsps", Host: net.JoinHostPort(t.host, cameraPort), Path: "/streaming/live/1"}
+	conn.Auth("bblp", t.code)
+	conn.Timeout = 8
 	// Hang up once, and let the reading side finish before tidying up after it.
 	var once sync.Once
 	hangUp := func() { once.Do(func() { conn.Close() }) }
@@ -146,7 +150,7 @@ func stream(ctx context.Context, host, code string, ring *reel, show func(*pictu
 	units := make(chan []byte, 90)
 	lost := false
 	sender := core.NewSender(track.Media, track.Codec)
-	sender.Handler = h264.RTPDepay(track.Codec, func(p *rtp.Packet) {
+	unpack := h264.RTPDepay(track.Codec, func(p *rtp.Packet) {
 		key := h264.IsKeyframe(p.Payload)
 		if lost && !key {
 			return // skip to the next whole picture after falling behind
@@ -158,13 +162,22 @@ func stream(ctx context.Context, host, code string, ring *reel, show func(*pictu
 			lost = true
 		}
 	})
+	ended := make(chan error, 2)
+	sender.Handler = func(p *rtp.Packet) {
+		defer catch(ended)
+		unpack(p)
+	}
 	sender.HandleRTP(track)
 
-	ended := make(chan error, 1)
 	reading = make(chan struct{})
 	go func() {
 		defer close(reading)
-		ended <- conn.Start()
+		defer catch(ended)
+		err := conn.Start()
+		select {
+		case ended <- err:
+		default:
+		}
 	}()
 	return decodeLoop(ctx, units, ended, ring, show)
 }
@@ -197,7 +210,7 @@ func decodeLoop(ctx context.Context, units <-chan []byte, ended <-chan error, ri
 			if h264.IsKeyframe(avcc) {
 				if s := findSPS(avcc); s != nil && string(s) != string(sps) {
 					info := h264.DecodeSPS(s)
-					if info == nil {
+					if info == nil || !sane(int(info.Width()), int(info.Height())) {
 						continue
 					}
 					if dec != nil {
@@ -223,6 +236,20 @@ func decodeLoop(ctx context.Context, units <-chan []byte, ended <-chan error, ri
 		}
 	}
 }
+
+// catch turns a crash over a broken packet into the end of this connection.
+func catch(ended chan<- error) {
+	if p := recover(); p != nil {
+		log.Printf("%v\n%s", p, debug.Stack())
+		select {
+		case ended <- fmt.Errorf("internal error: %v", p):
+		default:
+		}
+	}
+}
+
+// sane keeps a broken or hostile camera from asking for all the memory there is.
+func sane(w, h int) bool { return w > 0 && h > 0 && w <= 8192 && h <= 8192 && w*h <= 16<<20 }
 
 // eachNAL walks length-prefixed H.264 units.
 func eachNAL(avcc []byte, f func([]byte)) {

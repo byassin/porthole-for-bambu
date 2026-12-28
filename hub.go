@@ -133,12 +133,15 @@ type attempt struct {
 	over bool
 }
 
-// try opens a printer and tells how it went, once.
-func (h *hub) try(t target, done func(target, error)) *attempt {
+// try opens a printer and tells how it went, once. Afresh means its owner says
+// that whatever answers at that address is the one, whoever was there before.
+func (h *hub) try(t target, afresh bool, done func(target, error)) *attempt {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if k, ok := h.set.find(t); ok {
-		if t.serial == "" {
+		if afresh {
+			t.serial = ""
+		} else if t.keys = k.keys; t.serial == "" {
 			t.serial = k.serial
 		}
 		if t.code == "" {

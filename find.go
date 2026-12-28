@@ -2,18 +2,17 @@ package main
 
 import (
 	"context"
-	"crypto/tls"
 	"net"
 	"net/netip"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 )
 
 type printer struct {
 	ip     string
-	serial string // the name on the printer's own certificate
+	serial string // the name on the printer's own certificate, which proves nothing
+	keys   string // its public keys, see trust.go
 }
 
 // findPrinters knocks on the two Bambu ports of every address on this PC's own
@@ -47,44 +46,24 @@ func scan(ctx context.Context, hosts []string) []printer {
 
 func probe(ctx context.Context, host string) (printer, bool) {
 	var wg sync.WaitGroup
-	var cam, status bool
-	var a, b string
-	wg.Add(2)
-	go func() { defer wg.Done(); cam, a = bambuPort(ctx, host, cameraPort) }()
-	go func() { defer wg.Done(); status, b = bambuPort(ctx, host, "8883") }()
+	var got [2]printer
+	for i, port := range []string{cameraPort, "8883"} {
+		wg.Go(func() { got[i], _ = ask(ctx, host, port, 1500*time.Millisecond) })
+	}
 	wg.Wait()
-	if !cam && !status {
-		return printer{}, false
+	p := printer{ip: host}
+	for _, g := range got {
+		if g.serial == "" {
+			continue
+		}
+		if p.serial == "" {
+			p.serial = g.serial
+		}
+		if !knows(p.keys, g.keys) {
+			p.keys = trimmed(p.keys + " " + g.keys)
+		}
 	}
-	if a == "" {
-		a = b
-	}
-	return printer{ip: host, serial: a}, true
-}
-
-// bambuPort reports whether a Bambu Lab device answers there, and its serial number.
-func bambuPort(ctx context.Context, host, port string) (bool, string) {
-	c, err := (&net.Dialer{Timeout: 1500 * time.Millisecond}).DialContext(ctx, "tcp", net.JoinHostPort(host, port))
-	if err != nil {
-		return false, ""
-	}
-	defer c.Close()
-	c.SetDeadline(time.Now().Add(5 * time.Second))
-	// The certificate is signed by Bambu Lab's own authority, which no PC knows,
-	// so it is read here and not verified.
-	t := tls.Client(c, &tls.Config{InsecureSkipVerify: true})
-	if t.HandshakeContext(ctx) != nil {
-		return false, ""
-	}
-	certs := t.ConnectionState().PeerCertificates
-	if len(certs) == 0 {
-		return false, ""
-	}
-	issuer := certs[0].Issuer
-	if !strings.HasPrefix(issuer.CommonName, "BBL") && !strings.Contains(strings.Join(issuer.Organization, " "), "BBL") {
-		return false, ""
-	}
-	return true, certs[0].Subject.CommonName
+	return p, p.serial != ""
 }
 
 func localHosts() []string {

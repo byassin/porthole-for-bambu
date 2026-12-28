@@ -159,6 +159,7 @@ type ui struct {
 	trying    *attempt
 	outcome   chan outcome
 	failed    error
+	doubted   string // the address that failed because it may be another printer
 	hint      string
 	picked    target
 	manual    bool
@@ -171,7 +172,7 @@ type ui struct {
 	topKey, infoKey, fullKey                                        widget.Clickable
 	inKey, outKey, gearKey, resetKey, minKey, closeKey              widget.Clickable
 	alertsRow, keepRow, topRow, changeRow, addRow, quitRow, doneBtn widget.Clickable
-	removeRow, retryBtn, helpChangeBtn                              widget.Clickable
+	removeRow, retryBtn, mineBtn, helpChangeBtn                     widget.Clickable
 	addBtn, addCancel, camRow, blindRow, newPrinterRow              widget.Clickable
 	sizes, looks                                                    [3]widget.Clickable
 	picks                                                           []widget.Clickable
@@ -576,7 +577,13 @@ func (u *ui) sheet(v sight) (string, layout.Widget) {
 }
 
 func (u *ui) needHelp(v sight) bool {
-	return u.camShown && u.open == sheetNone && !v.setup && u.helpCard(v) != nil
+	return u.open == sheetNone && !v.setup && u.helps(v)
+}
+
+// helps says whether help is due. A widget without the camera has room for the
+// one question that can't wait.
+func (u *ui) helps(v sight) bool {
+	return (u.camShown || v.phase == phaseStranger && u.eng.Load() != nil) && u.helpCard(v) != nil
 }
 
 // layer is a card on its way in, there, or on its way out.
@@ -598,7 +605,7 @@ func (u *ui) layers(gtx layout.Context, v sight) []layer {
 		name, one = u.sheet(v)
 	case v.setup && u.open == sheetNone:
 		one, name = u.setupCard(v), "setup"
-	case u.camShown && u.helpCard(v) != nil:
+	case u.helps(v):
 		one, name = u.helpCard(v), "help"
 	}
 	if one != nil {
@@ -1059,6 +1066,11 @@ func (u *ui) input(gtx layout.Context, v sight) {
 			e.nudge()
 		}
 	})
+	did(&u.mineBtn, func() {
+		if e := u.eng.Load(); e != nil {
+			e.accept(v.claim)
+		}
+	})
 	did(&u.changeRow, func() { u.change(false) })
 	did(&u.helpChangeBtn, func() { u.change(false) })
 	did(&u.otherBtn, func() { u.change(false) })
@@ -1147,10 +1159,11 @@ func (u *ui) submit(v sight) {
 	case t.code == "" && (!known || v.phase == phaseCode && !v.choosing):
 		u.hint = "Type the access code first."
 	default:
-		u.hint, u.failed = "", nil
+		afresh := u.failed != nil && u.doubted == t.host
+		u.hint, u.failed, u.doubted = "", nil, ""
 		var a *attempt
 		ready := make(chan struct{})
-		a = u.hub.try(t, func(got target, err error) {
+		a = u.hub.try(t, afresh, func(got target, err error) {
 			<-ready
 			u.outcome <- outcome{a, got, err}
 			u.ask()
@@ -1174,7 +1187,9 @@ func (u *ui) settle(gtx layout.Context) {
 		}
 		u.trying = nil
 		if o.err != nil {
-			u.failed = o.err
+			if u.failed = o.err; errors.Is(o.err, errStranger) || errors.Is(o.err, errOther) {
+				u.doubted = o.t.host
+			}
 			continue
 		}
 		u.code.SetText("")
