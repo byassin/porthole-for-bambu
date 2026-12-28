@@ -48,7 +48,7 @@ jobs:
             out/*.png
             out/*.log
   mac:
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5

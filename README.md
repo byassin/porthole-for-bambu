@@ -12,7 +12,8 @@ no cloud, no account, no server to run.
 It's made for every Bambu Lab printer with a camera, from the A1 mini to the H2 series.
 See [which printers](#which-printers) for what has been tried so far.
 
-*The pictures on this page show the pretend printer that Porthole is tested with.*
+*The pictures on this page show the pretend printer that Porthole is tested with. Its
+camera view is a 3D scene, modelled on what a real one shows.*
 
 ## What it does
 
